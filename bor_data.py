@@ -22,6 +22,17 @@ from PyQt5.QtGui import (QColor, QPainter, QTransform)
 from core import clamp, iu
 
 
+def ci_key(s):
+    """大小写不敏感的排序键。
+
+    全软件的列表排序都用它 —— 否则 ASCII 序会把大写字母全排在小写
+    前面（Zebra 排在 apple 前头），看着很乱。同字母不同大小写时再按
+    原字符串排一次，保证顺序稳定。
+    """
+    t = "" if s is None else str(s)
+    return (t.lower(), t)
+
+
 
 # ====================================================================
 # 原 bor_manual_data.py
@@ -87,6 +98,69 @@ BUILTIN_FUNCS = frozenset([
     "tossentity",
     "updateframe",
 ])
+
+# 手册「Script Reference」里其余的内置函数：有些条目是
+# `<b>getentityproperty(...) / changeentityproperty(...)</b>` 这样把两个
+# 函数写在同一行，只按「<b> 后紧跟函数名」提取会漏掉后半截。这里把
+# 全部函数条目（含并列名）与常见别名一次补全，深度检错检查脚本内部
+# 函数调用时才不会把引擎内置函数误报成「未定义」（#161）。
+_EXTRA_BUILTIN_FUNCS = frozenset("""
+add ajspecial allocscript array changeentityproperty changeplayerproperty
+changeopenborvariant changelevelproperty getlevelproperty getplayerproperty
+change_basemap generate_basemap generatebasemap
+checkbasemap checkbasemapindex checkhole checkholeindex
+checkplatformabove checkplatformbelow checkplatformbetween checkwall checkwallindex
+closefilestream compilescript createfilestream delete drawboxtoscreen
+drawdottoscreen executescript fademusic filestreamappend filestreamnextline
+get getentityproperty getfilestreamargument getfilestreamline
+getfilestreamposition getrecordingstatus getsaveinfo gotomainmenu
+isactivesample isfirst islast key loadgamefile loadsample loadscript main
+next oncreate ondestroy openfilestream options pausemusic pausesample
+pausesamples playanimation playgame previous projectile querychannel
+recordinputs reset sampleid savefilestream set setanimation setfilestreamposition
+setmusictempo setmusicvolume shutdown size smartbomb stop_last_sound
+stopchannel strinfirst strinlast strleft strlength strright strwidth substr
+unloadsample updateframe value
+""".split())
+BUILTIN_FUNCS = BUILTIN_FUNCS | _EXTRA_BUILTIN_FUNCS
+
+# #162：OpenBOR 手册里的「预设脚本函数」表。
+# 来源：OpenBORManual - DCEmulation.html，机械提取手册中所有
+# <b>函数名(参数)</b> 条目（含同一行并列写法，例如 getentityproperty /
+# changeentityproperty），统一小写去重，共 155 个。固化成常量是为了运行时
+# 不依赖手册文件路径；手册换版时按上述规则重新提取一次即可。
+MANUAL_FUNCS = frozenset("""
+add ajspecial allocscreen allocscript array backrun bindentity block cant
+changedrawmethod changeentityproperty changelevelproperty changelight
+changepalette changeplayerproperty changeshadowcolor checkbasemap
+checkbasemapindex checkhole checkholeindex checkplatformabove
+checkplatformbelow checkplatformbetween checkrange checkwall checkwallindex
+clearglobalvar clearlocalvar clearspawnentry closefilestream compilescript
+createfilestream damageentity delete dodge drawbox drawdot drawline
+drawlinetoscreen drawscreen drawsprite drawspritetoscreen drawstring
+executeanimation executescript fademusic faint filestreamappend
+filestreamnextline findtarget free generatebasemap get getentity
+getentityproperty getentityvar getfilestreamargument getfilestreamline
+getfilestreamposition getglobalvar getindexedvar getlocalvar
+getplayerproperty getrecordingstatus getsaveinfo getscriptvar gotomainmenu
+grabbackwalk grabbedbackwalk grabbedturn grabbedwalk grabbedwalkdown
+grabbedwalkup grabturn grabwalk grabwalkdown grabwalkup hitobstacle
+hitplatform hitwall idle instead isactivesample isempty isfirst islast
+jumptobranch key killentity land loadgamefile loadmodel loadsample
+loadscript loadsprite main next null oncreate ondestroy openborconstant
+openborvariant openfilestream options pausemusic pausesample pausesamples
+performattack playerkeys playgame playgif playmusic playsample playwebm
+previous querychannel rand recordinputs reset respawn rgbcolor run
+runjump sampleid savefilestream select set setdrawmethod setentityvar
+setfilestreamposition setglobalvar setidle setindexedvar setlocalvar
+setmusictempo setmusicvolume setscriptvar setspawnentry shutdown size
+smartbomb spawn srand strinfirst strinlast strleft strlength strright
+strwidth tossentity unloadsample updateframe value waiting walk
+""".split())
+
+# 1.1 用的预设函数集：手册表 + 代码里补充过的引擎内置函数，统一小写
+PRESET_FUNCS = frozenset(MANUAL_FUNCS) | frozenset(
+    x.lower() for x in BUILTIN_FUNCS)
 
 ENTITY_EVENT_SCRIPTS = frozenset([
     "animationscript",
@@ -211,6 +285,8 @@ HEADER_FIELDS = frozenset([
     "palette",
     "parrow",
     "parrow2",
+    "parrow3",
+    "parrow4",
     "playshot",
     "playshotno",
     "project",
@@ -416,6 +492,7 @@ _HEADER_MIN = {
     "remap": 2, "hmap": 2, "komap": 2, "makeinv": 1, "risetime": 2,
     "riseinv": 1, "weaploss": 2, "score": 1, "secret": 2, "defense": 2,
     "running": 1, "mpset": 1, "edelay": 1, "dust": 1, "parrow": 1,
+    "parrow3": 1, "parrow4": 1,
     "smartbomb": 1, "atchain": 1, "icon": 1, "noquake": 1, "nomove": 1, 
 }
 
@@ -435,7 +512,8 @@ _HEADER_ARITY = {
     "subject_to_gravity": 1, "subject_to_screen": 1, "subject_to_minz": 1,
     "subject_to_maxz": 1, "offscreenkill": 1, "aggression": 1,
     "hitenemy": 2, "shadow": 1, "aironly": 1, "gfxshadow": 2, "alpha": 1,
-    "parrow": 3, "parrow2": 3, "diesound": 1, "setlayer": 1, "load": 1,
+    "parrow": 3, "parrow2": 3, "parrow3": 3, "parrow4": 3,
+    "diesound": 1, "setlayer": 1, "load": 1,
     "knife": 1, "star": 1, "boomerang": 1, "bomb": 1, "pbomb": 1,
     "playshot": 1, "playshotno": 1, "rider": 1, "flash": 1, "bflash": 1,
     "dust": 3, "toflip": 1, "noatflash": 1, "atchain": None, "combostyle": 1,
@@ -459,7 +537,8 @@ _HEADER_ARITY = {
     "attackthrottle": 2,
 }
 # 允许“新建字段”选择的 header 字段
-HEADER_CMDS = sorted(set(_HEADER_ARITY) | set(HEADER_FIELDS))
+HEADER_CMDS = sorted(set(_HEADER_ARITY) | set(HEADER_FIELDS),
+                    key=ci_key)
 # 合法的 header 字段名（Entity Events 的 script 引用指令也算）
 VALID_HEADER = (set(_HEADER_ARITY) | set(HEADER_FIELDS)
                 | set(ENTITY_EVENT_SCRIPTS))
@@ -498,6 +577,75 @@ def is_script_end(cmd):
     return (cmd or "").lower().startswith("@end_script")
 
 
+# ---- 全局 script / end_script 配对（#165）----
+# 这两个标记是**全局级**的：状态跨 anim / 对象边界延续，不按块重置；
+# 也不要求各自独占一行 —— 标记可以出现在行内任意位置，同一行里甚至
+# 可以同时有 start 与 end（end 在前、start 在后也按出现顺序处理）。
+# 注释（# 之后）里的 @script / @end_script 不算标记（真实 mod 有整行注释）。
+_SCRIPT_MARK_RE = re.compile(r"@end_script\b|@script\b", re.I)
+
+
+def script_marks(raw):
+    """按出现顺序返回一行内的脚本标记 [("start"|"end", 位置), ...]。
+
+    只看注释之外的部分；`script\\t@script` 这种 header 写法里的第二个
+    @script 也会被认出来。
+    """
+    code, _ = split_comment(raw or "")
+    out = []
+    for m in _SCRIPT_MARK_RE.finditer(code):
+        kind = ("end" if m.group(0).lower().startswith("@end_script")
+                else "start")
+        out.append((kind, m.start()))
+    return out
+
+
+def script_spans(raw_lines):
+    """全局配对，返回 [(起始行, 结束行, 是否闭合)]（行下标，都含）。
+
+    - 状态跨 anim / 对象边界延续，不因遇到 anim / spawn 而重置；
+    - 标记可在行内任意位置，end_script 不必独占一行；
+    - 同一行里的 start / end 按出现顺序处理（可出现多对）；
+    - 未闭合的块延续到文件末尾，closed=False；
+    - 孤立的 end（前面没有 start）忽略，由 EntityDoc 的隐式块兜底处理。
+    """
+    spans = []
+    st = None
+    for i, raw in enumerate(raw_lines):
+        for kind, _pos in script_marks(raw):
+            if kind == "start":
+                if st is None:
+                    st = i
+            else:
+                if st is not None:
+                    spans.append((st, i, True))
+                    st = None
+    if st is not None:
+        spans.append((st, max(st, len(raw_lines) - 1), False))
+    return spans
+
+
+def script_line_flags(raw_lines):
+    """每行是否属于脚本块（含标记所在行），配合全局配对（#165）。
+
+    已闭合的块严格按标记全局延续；漏写 @end_script 的未闭合块截断到
+    下一个 anim 行（保留旧容错），否则真实 mod 里那种「@script 之后
+    直接跟动画命令」会把文件后半段整个吞掉。
+    """
+    flags = [False] * len(raw_lines)
+    for a, b, closed in script_spans(raw_lines):
+        end = b
+        if not closed:
+            for j in range(a + 1, b + 1):
+                if Line(raw_lines[j]).cmd() == "anim":
+                    end = j - 1
+                    break
+        for j in range(a, max(a, end) + 1):
+            if j < len(flags):
+                flags[j] = True
+    return flags
+
+
 def suggest_header_field(name):
     """为拼错的 header 字段给出最接近的合法字段名。"""
     m = difflib.get_close_matches(name.lower(), sorted(VALID_HEADER),
@@ -515,10 +663,13 @@ def split_comment(line):
 
 class Line:
     """一行实体文本。raw 始终为最新文本。"""
-    __slots__ = ("raw",)
+    __slots__ = ("raw", "src_line")
 
-    def __init__(self, raw):
+    def __init__(self, raw, src_line=0):
         self.raw = raw
+        # #165：原始文件里的行下标，用来把「全局脚本块」映射回本行。
+        # 手工构造的 Line 默认 0，不影响任何既有调用。
+        self.src_line = src_line
 
     def tokens(self):
         code, _ = split_comment(self.raw)
@@ -556,6 +707,9 @@ class Anim:
         self.name = name                  # 原始大小写
         self.extra = list(extra or [])    # anim 行上多余的参数（通常是非法空格）
         self.lines = []                   # List[Line]，含 anim 行之后的所有行
+        # #165：由 EntityDoc 按全局 script/end_script 配对填好，
+        # 长度与 lines 一致；None 表示手工构造的 Anim，退回旧的行首判定。
+        self.script_flags = None
 
     # ---- 命令查找 ----
     def find_cmd(self, cmd):
@@ -593,16 +747,32 @@ class Anim:
         atcmd = []            # 本帧之前的 @cmd 行下标
         script = None         # 本帧之前的脚本块 (start_idx, end_idx)
         script_start = None
+        flags = getattr(self, "script_flags", None)
+        if flags is not None and len(flags) != len(self.lines):
+            # 编辑器增删过行（CmdField 勾选会 insert / del a.lines），
+            # 预存的标记数组已对不上：按当前片段重算一次，避免下标越界。
+            flags = script_line_flags([x.raw for x in self.lines])
         for i, ln in enumerate(self.lines):
             c, a = ln.cmd(), ln.args()
-            if script_start is not None:          # 处于脚本区块内
-                if is_script_end(c):
-                    script = (script_start, i)
+            if flags is not None:
+                # #165：全局配对结果（可跨 anim），块内一律跳过
+                if i < len(flags) and flags[i]:
+                    if script_start is None:
+                        script_start = i
+                    continue
+                if script_start is not None:
+                    script = (script_start, i - 1)
                     script_start = None
-                continue
-            if is_script_start(c, a):
-                script_start = i      # @script / “script @script” 都算块开头
-                continue
+            else:
+                # 兼容手工构造的 Anim：仍按行首标记判定
+                if script_start is not None:      # 处于脚本区块内
+                    if is_script_end(c):
+                        script = (script_start, i)
+                        script_start = None
+                    continue
+                if is_script_start(c, a):
+                    script_start = i
+                    continue
             if c == "frame":
                 out.append({"line_idx": i, "path": a[0] if a else "",
                             "delay": delay, "offset": offset, "bbox": bbox,
@@ -679,37 +849,26 @@ class EntityDoc:
         self.pre_lines, self.anims = [], []
         self.scripts = []
         raw_lines = text.splitlines()
+        # #165：script / end_script 是全局配对，按行内标记扫描，
+        # 状态跨 anim 延续，标记不必独占一行。
+        self.raw_lines = raw_lines        # 供深度检错取全局块正文
+        self.script_blocks = script_spans(raw_lines)
+        flags = script_line_flags(raw_lines)
         cur = None
-        gs = None                         # 全局脚本块起始下标（None=不在脚本内）
-        for raw in raw_lines:
-            ln = Line(raw)
-            c = ln.cmd()
-            if gs is not None:
-                if is_script_end(c):
-                    self.pre_lines.append(ln)
-                    self.scripts.append((gs, len(self.pre_lines) - 1))
-                    gs = None
-                elif c == "anim":
-                    # 忘了写 @end_script 就直接开了 anim：块到这里为止，
-                    # 块内内容照旧整体跳过，绝不拿去当字段校验
-                    self.scripts.append((gs, len(self.pre_lines) - 1))
-                    gs = None
-                    a = ln.args()
-                    cur = Anim(a[0] if a else "", a[1:] if len(a) > 1 else [])
-                    self.anims.append(cur)
-                else:
-                    self.pre_lines.append(ln)
-                continue
-            if is_script_start(c, ln.args()):
+        for i, raw in enumerate(raw_lines):
+            ln = Line(raw, i)
+            if flags[i]:
+                # 脚本块内容（含同一行 / 行尾的标记）：整体跳过，
+                # 绝不拿去当 Header 字段、anim 或动画命令
                 if cur is None:
                     self.pre_lines.append(ln)
-                    gs = len(self.pre_lines) - 1
                 else:
-                    cur.lines.append(ln)  # anim 内脚本由 Anim.frames() 处理
+                    cur.lines.append(ln)
                 continue
+            c = ln.cmd()
             if cur is None and is_script_end(c):
-                # 少数 mod 漏写了 @script 开头，直接就是 C 代码 + @end_script：
-                # 往前回溯出整段脚本，照样整块跳过，不拿去当 Header 字段。
+                # 少数 mod 漏写 @script 开头，直接 C 代码 + @end_script：
+                # 往前回溯出整段脚本，照样整块跳过（#165 保留的兜底）。
                 st = self._implicit_script_start()
                 if st is not None:
                     self.pre_lines.append(ln)
@@ -723,8 +882,18 @@ class EntityDoc:
                 self.pre_lines.append(ln)
             else:
                 cur.lines.append(ln)
-        if gs is not None:            # 文件结束了块还没关：同样整块跳过
-            self.scripts.append((gs, max(gs, len(self.pre_lines) - 1)))
+        # 把全局脚本块映射回 pre_lines 下标（header 区那一部分）
+        for a, b, _closed in self.script_blocks:
+            idxs = [j for j, ln in enumerate(self.pre_lines)
+                    if a <= ln.src_line <= b]
+            if idxs:
+                self.scripts.append((min(idxs), max(idxs)))
+        self.scripts.sort()
+        # 每个动画的全局脚本标记（长度与 a.lines 一致）
+        for a in self.anims:
+            a.script_flags = [flags[ln.src_line]
+                              if ln.src_line < len(flags) else False
+                              for ln in a.lines]
 
     def _implicit_script_start(self):
         """漏写 @script 开头时的兜底：从 pre_lines 末尾往前找块的起点。
@@ -768,11 +937,16 @@ class EntityDoc:
         for a, b in self.scripts:
             body = [self.pre_lines[k].raw.strip() for k in range(a + 1, b)]
             body = [x for x in body if x]
+            if a == b:
+                # #165：@script … @end_script 写在同一行时，整行就是正文
+                raw = self.pre_lines[a].raw.strip()
+                if raw:
+                    body = [raw]
             # Header 里允许两种 script 写法：路径（script x.c）或
             # @script … @end_script 块；块整体视为 script 字段的值
             out.append((a, "script",
                         [" ⏎ ".join(body)] if body else ["（空脚本）"]))
-        out.sort(key=lambda t: t[0])
+        out.sort(key=lambda t: ci_key(t[0]))
         return out
 
     def is_script_block(self, idx):
@@ -873,6 +1047,81 @@ class ModelsTxt:
                     except ValueError:
                         pass
 
+    def add_entity(self, name, rel):
+        """往 models.txt 末尾加一行 `load {name} {rel}` 并写盘。
+
+        rel 是相对 data 目录的正斜杠路径。已有同名实体时返回 False（不重复加）。
+        写盘成功后 entities 列表同步刷新。
+        """
+        rel = rel.replace("\\", "/")
+        for kind, n, r in self.entities:
+            if n.lower() == name.lower():
+                return False
+        # 沿用文件里已有 load 行的分隔习惯（通常是制表符）
+        sep = "\t"
+        try:
+            with open(self.path, "r", encoding="utf-8", errors="replace") as fp:
+                text = fp.read()
+            for raw in text.splitlines():
+                code, _ = split_comment(raw)
+                if code.split() and code.split()[0].lower() == "load":
+                    sep = _sep_of(code, "load") or "\t"
+                    break
+        except Exception:
+            return False
+        line = "load" + sep + name + " " + rel
+        if text and not text.endswith("\n"):
+            text += "\n"
+        text += line + "\n"
+        try:
+            with open(self.path, "w", encoding="utf-8") as fp:
+                fp.write(text)
+        except Exception:
+            return False
+        self.entities.append(("load", name, rel))
+        return True
+
+    def has_entity(self, name):
+        for _k, n, _r in self.entities:
+            if n.lower() == name.lower():
+                return True
+        return False
+
+    def remove_entity(self, name):
+        """把某个实体从 models.txt 里摘掉（load / know 行）并写盘。
+
+        只摘注册行，**不动实体 txt 本身** —— 那是素材，删了找不回来；
+        想彻底清掉让用户自己去文件管理器里删。
+        返回有没有真的摘掉一行。
+        """
+        key = (name or "").strip().lower()
+        if not key:
+            return False
+        try:
+            with open(self.path, "r", encoding="utf-8",
+                      errors="replace") as fp:
+                text = fp.read()
+        except Exception:
+            return False
+        out, hit = [], False
+        for raw in text.splitlines():
+            code, _ = split_comment(raw)
+            t = code.split()
+            if len(t) >= 3 and t[0].lower() in ("load", "know") \
+                    and t[1].lower() == key:
+                hit = True
+                continue
+            out.append(raw)
+        if not hit:
+            return False
+        try:
+            with open(self.path, "w", encoding="utf-8") as fp:
+                fp.write("\n".join(out) + ("\n" if out else ""))
+        except Exception:
+            return False
+        self.entities = [e for e in self.entities if e[1].lower() != key]
+        return True
+
 
 # ---------------- 路径解析 ----------------
 def resolve_frame_path(root_dirs, rel):
@@ -904,6 +1153,23 @@ def resolve_frame_path(root_dirs, rel):
 ERR, WARN = "error", "warning"
 
 
+def anim_equiv_key(name):
+    """可编号动画：无编号与编号 1 等价，统一归一到无编号形式（#164）。
+
+    pain1→pain、fall1→fall、death1→death、attack1→attack、
+    freespecial1→freespecial、special1→special …；
+    其余名字（含 attack2 / pain2 / special4 …）原样返回。
+    手册里以带编号独立名列出的族（special2/3、grabattack2、
+    jumpattack2/3 …）也一并认，避免把 base1 误报成「未知动画名」。
+    """
+    n = (name or "").lower()
+    m = re.match(r"^([a-z]+)1$", n)
+    if m and (m.group(1) in _NUMBERED_ANIMS
+              or m.group(1) in _BASE_ANIMS):
+        return m.group(1)
+    return n
+
+
 def classify_anim(name, limits):
     """返回 (规范名, 编号 or None, error_msg or None)。"""
     if name.lower() in _BASE_ANIMS:      # 先整体匹配（grabattack2 等含数字的独立名）
@@ -927,14 +1193,22 @@ def classify_anim(name, limits):
         if num is not None and num == 0:
             return base, num, f"“{name}” 编号不能为 0"
         return base, num, None
-    return base, num, f"未知动画名 “{name}”（引擎将报 Invalid animation name）"
+    if base in _BASE_ANIMS:
+        # #164：手册里以带编号独立名出现的族（special2/3、grabattack2、
+        # jumpattack2/3 …），其无编号与编号 1 等价，baseN 也合法。
+        return base, num, None
+    return base, num, f"未知动画名 “{name}”"
 
 
-def validate_entity(doc, models, root_dirs):
+def validate_entity(doc, models, root_dirs, deep=False):
     """返回 [(severity, message, key)]。
     severity: 'error' / 'warning'
     key: None 或 ("anim", 动画名小写) 或 ("header", 字段名小写)
          —— 供 UI 把问题定位到动画列表 / Header 字段条目上。
+
+    deep=False（导入时的自动纠错）：只查 Header 字段 + 动画这一级
+    （动画名 / 编号 / 重复 / 必备动画是否齐全），不逐帧看图片与帧命令
+    —— 帧级、脚本函数调用级检查留给「深度检错」，导入才快得起来。
     """
     issues = []
 
@@ -970,8 +1244,8 @@ def validate_entity(doc, models, root_dirs):
         # 动画级 / 帧级命令却写在 anim 之外 → 不会生效，视为错误
         if cl in _FRAME_PROP_CMDS or cl in _CORE_FRAME_CMDS \
                 or cl in _ANIM_LEVEL_SET:
-            err(f"字段 “{cmd}” 是动画/帧级命令，却写在任何 anim 之外"
-                f"（引擎不会采用，应放进某个 anim 块内）", ("header", cl))
+            err(f"字段 “{cmd}” 是动画/帧级命令，却写在任何 anim 之外",
+               ("header", cl))
             continue
         mn = _HEADER_MIN.get(cl)
         if cl in _HEADER_MIN and len(args) < mn:
@@ -979,12 +1253,14 @@ def validate_entity(doc, models, root_dirs):
                  f"当前只有 {len(args)} 个", ("header", cmd.lower()))
         if cl not in VALID_HEADER:
             sug = suggest_header_field(cl)
-            err(f"Header 字段 “{cmd}” 在 OpenBOR 中未定义，引擎会忽略它"
-                + (f"（是否想写 “{sug}”？）" if sug else f"可能是误写或使用了版本过时的设置，点击右下角问号标志可查看OpenBOR手册"),
+            err(f"未定义字段 “{cmd}”"
+                + (f"（是否想写 “{sug}”？）" if sug else f"点击右下角问号标志可查看OpenBOR手册"),
                 ("header", cl))
 
     anims_by_name = {}
-    has_death = any(a.name.lower().startswith("death") for a in doc.anims)
+    # #164：无编号 ≡ 编号 1，存在性判断一律先归一
+    has_death = any(anim_equiv_key(a.name).startswith("death")
+                    for a in doc.anims)
     fd = doc.header_get("falldie") or doc.header_get("death")
     if fd and fd[0] not in ("0",) and not has_death:
         err(f"falldie/death 设为 {fd[0]} 但没有 DEATH 动画（手册强制要求）")
@@ -1013,7 +1289,11 @@ def validate_entity(doc, models, root_dirs):
 
         # 动画对实体类型的适用性（引擎不报错但永远无法触发）
         if t in ("player", "enemy", "npc"):
-            if base in _PLAYER_ONLY_ANIMS and t != "player":
+            # #160：enemy 带 VICTORY 是配置错误，不只是「永远不会播放」。
+            if t == "enemy" and base == "victory":
+                err(f"enemy 实体不应有 VICTORY 动画（胜利动画只有 player 会触发）",
+                    key)
+            elif base in _PLAYER_ONLY_ANIMS and t != "player":
                 warn(f"动画 “{label}” 只有 player 实体能触发，"
                      f"当前实体类型 {t} 下永远不会播放", key)
             elif base in _ENEMY_ONLY_ANIMS and t == "player":
@@ -1030,77 +1310,80 @@ def validate_entity(doc, models, root_dirs):
             warn(f"动画 “{label}” 帧数({n})与 WALK 帧数({walk_count})不一致",
                  key)
 
-        # 帧图存在性
-        for fr in frames:
-            p = fr["path"]
-            if not p:
-                err(f"动画 “{label}” 存在缺少路径的 frame 命令", key)
-            elif p.lower() != "none" and \
-                    resolve_frame_path(root_dirs, p) is None:
-                warn(f"动画 “{label}” 引用的图片不存在: {p}", key)
-            # 攻击框参数：全零 / attack 0 / >=4 个参数都合法；
-            # 少于 4 个且存在非零值 → 错误（x,y,w,h 不全）
-            if fr["attack"]:
-                ac, aa = fr["attack"]
-                if aa:
+        # 帧级检查（图片在不在、attack 参数、帧号越界…）比较慢，
+        # 交给「深度检错」去做；导入时的自动纠错只到动画这一级
+        if deep:
+            # 帧图存在性
+            for fr in frames:
+                p = fr["path"]
+                if not p:
+                    err(f"动画 “{label}” 存在缺少路径的 frame 命令", key)
+                elif p.lower() != "none" and \
+                        resolve_frame_path(root_dirs, p) is None:
+                    warn(f"动画 “{label}” 引用的图片不存在: {p}", key)
+                # 攻击框参数：全零 / attack 0 / >=4 个参数都合法；
+                # 少于 4 个且存在非零值 → 错误（x,y,w,h 不全）
+                if fr["attack"]:
+                    ac, aa = fr["attack"]
+                    if aa:
+                        try:
+                            vals = [float(v) for v in aa]
+                        except ValueError:
+                            vals = None
+                        if vals is not None and not all(v == 0 for v in vals) \
+                                and len(aa) < 4:
+                            err(f"动画 “{label}” 的 {ac} 参数只有 {len(aa)} 个"
+                                f"且存在非零值（x,y,w,h 四项不全）", key)
+    
+            # hitfx / hitflash 只在攻击框命中时才会触发
+            if any(fr["attack"] for fr in frames):
+                has_atk = True
+            else:
+                has_atk = False
+            if not has_atk:
+                for hc in ("hitfx", "hitflash"):
+                    _, hln = a.find_cmd(hc)
+                    if hln:
+                        warn(f"动画 “{label}” 设置了 {hc} 但没有任何攻击框"
+                             f"（永远不会被触发）", key)
+    
+            # 帧号命令越界
+            for cmd in ("landframe", "dropframe", "jumpframe", "throwframe",
+                        "shootframe", "tossframe", "flipframe", "weaponframe",
+                        "spawnframe", "summonframe", "unsummonframe", "quakeframe"):
+                _, ln = a.find_cmd(cmd)
+                if ln and ln.args():
                     try:
-                        vals = [float(v) for v in aa]
+                        fi = int(ln.args()[0])
+                        if fi >= n:
+                            if cmd == "landframe" and fi > n:
+                                err(f"动画 “{label}” 的 {cmd} 指向帧 {fi}，"
+                                    f"但该动画只有 {n} 帧"
+                                    "（落地后实体会消失！）", key)
+                            else:
+                                warn(f"动画 “{label}” 的 {cmd} 指向帧 {fi}，"
+                                     f"超出该动画的 {n} 帧范围", key)
                     except ValueError:
-                        vals = None
-                    if vals is not None and not all(v == 0 for v in vals) \
-                            and len(aa) < 4:
-                        err(f"动画 “{label}” 的 {ac} 参数只有 {len(aa)} 个"
-                            f"且存在非零值（x,y,w,h 四项不全）", key)
+                        warn(f"动画 “{label}” 的 {cmd} 帧号不是整数", key)
+            # jumpframe 重复
+            jc = sum(1 for ln in a.lines if ln.cmd() == "jumpframe")
+            if jc > 1:
+                warn(f"动画 “{label}” 声明了 {jc} 个 jumpframe，只有一个生效",
+                     key)
 
-        # hitfx / hitflash 只在攻击框命中时才会触发
-        if any(fr["attack"] for fr in frames):
-            has_atk = True
-        else:
-            has_atk = False
-        if not has_atk:
-            for hc in ("hitfx", "hitflash"):
-                _, hln = a.find_cmd(hc)
-                if hln:
-                    warn(f"动画 “{label}” 设置了 {hc} 但没有任何攻击框"
-                         f"（永远不会被触发）", key)
-
-        # 帧号命令越界
-        for cmd in ("landframe", "dropframe", "jumpframe", "throwframe",
-                    "shootframe", "tossframe", "flipframe", "weaponframe",
-                    "spawnframe", "summonframe", "unsummonframe", "quakeframe"):
-            _, ln = a.find_cmd(cmd)
-            if ln and ln.args():
-                try:
-                    fi = int(ln.args()[0])
-                    if fi >= n:
-                        if cmd == "landframe" and fi > n:
-                            err(f"动画 “{label}” 的 {cmd} 指向帧 {fi}，"
-                                f"但该动画只有 {n} 帧"
-                                "（落地后实体会消失！）", key)
-                        else:
-                            warn(f"动画 “{label}” 的 {cmd} 指向帧 {fi}，"
-                                 f"超出该动画的 {n} 帧范围", key)
-                except ValueError:
-                    warn(f"动画 “{label}” 的 {cmd} 帧号不是整数", key)
-        # jumpframe 重复
-        jc = sum(1 for ln in a.lines if ln.cmd() == "jumpframe")
-        if jc > 1:
-            warn(f"动画 “{label}” 声明了 {jc} 个 jumpframe，只有一个生效",
-                 key)
-
-    low = {a.name.lower() for a in doc.anims}
+    low = {anim_equiv_key(a.name) for a in doc.anims}
     if t in ("player", "enemy", "npc") or t is None:
         # 仅战斗型实体检查受击/倒地/起身动画（特效/面板等不需要）
         if "idle" not in low:
             err("缺少必备动画 IDLE")
         if t in ("player", "enemy"):
             for req in ("pain", "fall", "rise"):
-                if req not in low:
+                if anim_equiv_key(req) not in low:
                     sev = err if t == "player" else warn
                     sev(f"缺少必备动画 {req.upper()}")
         if t == "player":
             for req in ("attack1", "attack2"):
-                if req not in low:
+                if anim_equiv_key(req) not in low:
                     warn(f"玩家默认应有 {req.upper()} 动画")
     return issues
 
@@ -1109,8 +1392,106 @@ def validate_entity(doc, models, root_dirs):
 _DEF_RE = re.compile(
     r"\b(?:void|int|float|double|char|long|short|unsigned|signed|bool|"
     r"handle|pointer)\s+[\w\*\s]*?\b([A-Za-z_]\w*)\s*\(")
-_INC_RE = re.compile(r"^\s*#\s*include\s*[\"<]([^\">]+)[\">]", re.M)
+# OpenBOR 脚本既用 C 的 #include，也用引擎自己的 #import（真实工程里
+# #import 反而更多），语义一样：把被引用的 .c/.h 展开进来。检错必须一并
+# 递归，否则 #import 进来的函数定义会被误判成「找不到定义」（#162）。
+_INC_RE = re.compile(
+    r"^\s*#\s*(?:include|import)\s*[\"<]([^\">]+)[\">]", re.M)
 _SCRIPT_EXTS = (".c", ".h", ".txt", "")
+
+# ---- 脚本文件内部的函数调用解析（#161）----
+_C_KEYWORDS = frozenset("""
+if else for while do switch case default break continue return sizeof
+typedef struct union enum const static extern volatile register auto
+signed unsigned void int char float double long short bool goto inline
+typeof asm true false
+""".split())
+_C_LIB_FUNCS = frozenset("""
+printf sprintf snprintf fprintf scanf sscanf strlen strcpy strncpy strcat
+strcmp strncmp strchr strrchr strstr strtol strtod atoi atof atol
+memcpy memset memmove memcmp malloc calloc realloc abs labs fabs
+pow sqrt sin cos tan floor ceil round exit qsort bsearch toupper tolower
+isalpha isdigit isspace isalnum fopen fclose fread fwrite
+""".split())
+# 注释 / 字符串 / 字符字面量一律抹成空格，但保留换行以便算行号
+_C_STRIP_RE = re.compile(
+    r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'',
+    re.S)
+# 只剥注释、保留字符串 —— #include 的路径在引号里，不能一起抹掉
+_C_COMMENT_RE = re.compile(r'//[^\n]*|/\*.*?\*/', re.S)
+_CALL_RE = re.compile(r'\b([A-Za-z_]\w*)\s*\(')
+_DEFINE_FUNC_RE = re.compile(
+    r'^\s*#\s*define\s+([A-Za-z_]\w*)\s*\(', re.M)
+
+
+def _strip_c_literals(txt):
+    """去掉注释与字符串，保留换行 —— 行号才不会错位。"""
+    def repl(m):
+        return "".join("\n" if ch == "\n" else " " for ch in m.group(0))
+    return _C_STRIP_RE.sub(repl, txt)
+
+
+def _strip_c_comments_only(txt):
+    """只去掉注释、保留字符串与换行 —— 专供 #include 路径提取用。
+
+    _strip_c_literals() 会把 include 路径的引号内容也抹成空格，那样
+    _INC_RE 就再也找不到 include 了；这里刻意保留字符串，于是真实
+    include 能解析、注释里的伪 include 又不会混进来。
+    """
+    def repl(m):
+        return "".join("\n" if ch == "\n" else " " for ch in m.group(0))
+    return _C_COMMENT_RE.sub(repl, txt)
+
+
+def script_scan(path, root_dirs, cache=None, seen=None):
+    """扫描一份脚本（含 #include / #import 递归），返回 (defs, calls, files)。
+
+    defs  本脚本及所有 include/import 子脚本里定义的函数名（含 #define 宏）
+    calls [(文件路径, 函数名, 行号)] —— 这些脚本里出现的所有函数调用
+    files 可达脚本文件路径列表
+
+    深度检错用它「沿着实体引用的 script 文件」逐个核对调用是否有定义
+    （#161）；script_defs() 仍保留，只负责收集定义。
+    """
+    if cache is None:
+        cache = {}
+    if seen is None:
+        seen = set()
+    ap = os.path.normcase(os.path.abspath(path))
+    hit = cache.get(ap)
+    if isinstance(hit, tuple) and len(hit) == 3:
+        return hit
+    if ap in seen:                      # 循环 include
+        return (set(), [], [])
+    seen.add(ap)
+    txt = _read_text(path)
+    if txt is None:
+        cache[ap] = (set(), [], [])
+        return cache[ap]
+    clean = _strip_c_literals(txt)          # 去注释+字符串：给 defs/calls 用
+    inc_view = _strip_c_comments_only(txt)  # 仅去注释、留字符串：给 #include 用
+    defs = {m.group(1) for m in _DEF_RE.finditer(clean)}
+    defs |= set(_DEFINE_FUNC_RE.findall(clean))
+    calls = []
+    for i, line in enumerate(clean.splitlines(), 1):
+        if line.lstrip().startswith("#"):   # 预处理行不算调用
+            continue
+        for m in _CALL_RE.finditer(line):
+            nm = m.group(1)
+            if nm in _C_KEYWORDS:
+                continue
+            calls.append((ap, nm, i))
+    files = [ap]
+    base = os.path.dirname(ap)
+    for m in _INC_RE.finditer(inc_view):
+        sub = resolve_script_path(root_dirs, m.group(1), base)
+        if sub:
+            d2, c2, f2 = script_scan(sub, root_dirs, cache, seen)
+            defs |= d2
+            calls += c2
+            files += f2
+    cache[ap] = (defs, calls, files)
+    return cache[ap]
 
 
 def _read_text(path):
@@ -1141,7 +1522,7 @@ def resolve_script_path(root_dirs, rel, base_dir=None):
 
 
 def script_defs(path, root_dirs, cache=None, seen=None):
-    """返回脚本（含 #include 递归展开）内定义的函数名集合。"""
+    """返回脚本（含 #include / #import 递归展开）内定义的函数名集合。"""
     if cache is None:
         cache = {}
     if seen is None:
@@ -1156,14 +1537,57 @@ def script_defs(path, root_dirs, cache=None, seen=None):
     if txt is None:
         cache[ap] = set()
         return set()
-    funcs = {m.group(1) for m in _DEF_RE.finditer(txt)}
+    # 与 script_scan 保持同一套词法：注释 / 字符串里的伪定义不算，
+    # include / import 路径则要在「只剥注释」的视图里提取。
+    clean = _strip_c_literals(txt)
+    inc_view = _strip_c_comments_only(txt)
+    funcs = {m.group(1) for m in _DEF_RE.finditer(clean)}
+    funcs |= set(_DEFINE_FUNC_RE.findall(clean))
     base = os.path.dirname(ap)
-    for m in _INC_RE.finditer(txt):
+    for m in _INC_RE.finditer(inc_view):
         sub = resolve_script_path(root_dirs, m.group(1), base)
         if sub:
             funcs |= script_defs(sub, root_dirs, cache, seen)
     cache[ap] = funcs
     return funcs
+
+
+def cmd_calls(doc):
+    """#162 第 1 步：机械收集实体定义文件里 @cmd 调用的函数名（去重）。
+
+    返回 [(函数名, [(动画名, 行号) ...])]，按首次出现顺序排列。
+    只认合法的 C 标识符；空值、@ 开头、参数里的标点一律跳过。
+    """
+    out = []
+    index = {}
+    for a in doc.anims:
+        label = a.name or "(无名)"
+        for i, ln in enumerate(a.lines):
+            if ln.cmd() != "@cmd" or not ln.args():
+                continue
+            fn = ln.args()[0].split("(")[0].strip()
+            if not fn or fn.startswith("@"):
+                continue
+            if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", fn):
+                continue
+            if fn not in index:
+                index[fn] = len(out)
+                out.append((fn, []))
+            out[index[fn]][1].append((label, i))
+    return out
+
+
+def script_chain_defs(script_files, root_dirs, cache=None):
+    """#162 第 1.2 步：沿实体引用的所有 script + #include / #import 链，
+    收集「所有相关脚本文件」里按 C 语法定义的函数名（含 #define 宏）。
+    """
+    defs = set()
+    if cache is None:
+        cache = {}
+    for _ev, _rel, ap in script_files:
+        d, _calls, _files = script_scan(ap, root_dirs, cache)
+        defs |= d
+    return defs
 
 
 def _file_exists(root_dirs, rel, exts):
@@ -1189,9 +1613,16 @@ def deep_validate(doc, root_dirs, models=None):
 
     1) 所有非注释图片引用必须存在      -> error
     2) 所有非注释音频引用缺失          -> warning
-    3) @cmd 调用的函数必须是 OpenBOR 内置函数，或实体脚本
-       （animationscript / didblockscript / … 指向的文件）
-       及其 #include 递归子脚本中定义的函数 -> 否则 error
+    3) @cmd 函数来源核对（#162，按用户给的机械三步）：
+       1.  收集实体定义文件里所有 @cmd 调用的函数名，去重；
+       1.1 函数名在 OpenBOR 手册预设函数表 PRESET_FUNCS 里 -> 放行；
+       1.2 否则沿实体引用的 script（animationscript / didblockscript /
+           … 指向的 .c/.h）及其 #include / #import 链，按 C 函数定义
+           语法找定义；找不到 -> error。
+       实体文本 @script 块内定义的函数也算已定义。
+    3b) 这些脚本文件（含 #include / #import 递归）内部调用的函数同样
+        必须有定义 —— 预设 / 内置函数或任一可达脚本里定义的函数，
+        否则 error（#161）。
     """
     issues = []
 
@@ -1247,55 +1678,62 @@ def deep_validate(doc, root_dirs, models=None):
         rel = v[0]
         ap = resolve_script_path(root_dirs, rel)
         if ap is None:
-            err(f"脚本指令 {ev} 指向的文件不存在: {rel}", ("header", ev))
+            err(f"{ev} 指向的文件不存在: {rel}", ("header", ev))
         else:
             script_files.append((ev, rel, ap))
 
-    # 实体文本里 @script 块内定义的函数也算已定义
+    # 实体文本里 @script 块内定义的函数也算已定义。
+    # #165：script / end_script 是全局配对，不再每个动画各自从头找一次；
+    # 同一行 / 行尾的 end_script、跨 anim 的块都归到 doc.script_blocks。
     local_funcs = set()
     for s, e in doc.scripts:
         body = "\n".join(doc.pre_lines[k].raw for k in range(s, e + 1))
         local_funcs |= {m.group(1) for m in _DEF_RE.finditer(body)}
-    for a in doc.anims:
-        st = None
-        for i, ln in enumerate(a.lines):
-            c = ln.cmd()
-            if st is None and is_script_start(c, ln.args()):
-                st = i
-            elif st is not None and is_script_end(c):
-                body = "\n".join(a.lines[k].raw for k in range(st, i + 1))
-                local_funcs |= {m.group(1) for m in _DEF_RE.finditer(body)}
-                st = None
+    raws = getattr(doc, "raw_lines", None)
+    if raws:
+        for a, b, _closed in getattr(doc, "script_blocks", []):
+            body = "\n".join(raws[k]
+                             for k in range(a, min(b, len(raws) - 1) + 1))
+            local_funcs |= {m.group(1) for m in _DEF_RE.finditer(body)}
 
     all_funcs = set(local_funcs)
     for _, _, ap in script_files:
         all_funcs |= script_defs(ap, root_dirs, cache)
 
-    # @cmd 调用
-    for a in doc.anims:
-        label = a.name or "(无名)"
-        key = ("anim", a.name.lower()) if a.name else None
-        for ln in a.lines:
-            if ln.cmd() != "@cmd" or not ln.args():
+    # ---- 3b) 沿着实体引用的脚本（含 #include 递归）核对函数定义（#161）----
+    # 以前只查实体 txt 里的 @cmd 调用，脚本文件内部互相调用的函数有没有
+    # 定义完全没管 —— 这正是「函数定义不存在却查不出来」的原因。
+    known = (set(all_funcs) | set(BUILTIN_FUNCS) | set(_C_LIB_FUNCS)
+             | set(PRESET_FUNCS))   # #162：手册预设函数也别误报
+    scan_cache = {}
+    scans = []
+    for ev, rel, ap in script_files:
+        defs, calls, _files = script_scan(ap, root_dirs, scan_cache)
+        known |= defs          # #define 宏 / 并列声明等补充
+        scans.append((ev, rel, calls))
+    reported = set()
+    for ev, rel, calls in scans:
+        for fpath, fn, lineno in calls:
+            if fn in known or (fpath, fn) in reported:
                 continue
-            fn = ln.args()[0]
-            fn_base = fn.split("(")[0].strip()
-            if not fn_base or fn_base.startswith("@"):
-                continue
-            if fn_base in BUILTIN_FUNCS or fn_base in all_funcs:
-                continue
-            raw = ln.raw.strip()
-            if "@cmd" in raw and fn_base not in BUILTIN_FUNCS:
-                sug = difflib.get_close_matches(
-                    fn_base, sorted(BUILTIN_FUNCS | all_funcs),
-                    n=1, cutoff=0.7)
-                extra = ""
-                if not script_files:
-                    extra = "（实体没有声明任何 script 指令，无法找到来源）"
-                elif sug:
-                    extra = f"（是否想写 “{sug[0]}”？）"
-                err(f"动画 “{label}” 的 @cmd 调用了未定义函数 "
-                    f"“{fn_base}”{extra}", key)
+            reported.add((fpath, fn))
+            err(f"脚本 {ev}（{rel}）→ {os.path.basename(fpath)} 第 {lineno} 行"
+                f"调用了未定义函数 “{fn}”（实体声明的脚本及其 #include 里"
+                f"都没有定义，也不是引擎内置函数）", ("header", ev))
+
+    # ---- 3c) @cmd 函数的机械来源核对（#162）----
+    # 1) 去重收集 → 1.1 手册预设函数 → 1.2 实体引用脚本及 include 链
+    chain_defs = script_chain_defs(script_files, root_dirs, scan_cache)
+    defined = set(all_funcs) | chain_defs
+    for fn, sites in cmd_calls(doc):
+        if fn.lower() in PRESET_FUNCS:        # 1.1 引擎预设函数，放行
+            continue
+        if fn in defined:                     # 1.2 脚本链里找到定义，放行
+            continue
+        label, lineno = sites[0]
+        key = ("anim", label.lower()) if label != "(无名)" else None
+        err(f"未定义的函数 “{fn}”"
+            f"（动画 “{label}” 第 {lineno} 行首次调用）", key)
     return issues
 
 
@@ -1312,6 +1750,10 @@ OBJ_STARTS = {
 }
 # 只在“已经进入对象区之后”才算对象（否则是关卡属性）
 OBJ_LATE = {"music", "musicfade"}
+# 真正能拥有 spawn 属性的只有实体块（spawn / group / wait）。
+# scrollx / shadowcolor / light 这些本身也是关卡指令，不该吞掉
+# 跟在它们后面的关卡属性（01_3Brazil 就是 shadowcolor 吃掉了 spawn1~3）
+ENTITY_STARTS = {"spawn", "group", "wait"}
 # 关卡属性（非对象）—— 只是给界面分组显示用，未知命令也一样会被原样保留
 HEADER_GRAPHICS = ("music", "bossmusic", "background", "bglayer", "fglayer",
                    "frontpanel", "panel", "order", "palette", "water",
@@ -1323,6 +1765,12 @@ HEADER_SETTINGS = ("type", "direction", "settime", "notime", "noreset",
                    "typemp", "aggressive", "speed", "blocked", "chargerate",
                    "setweap")
 HEADER_TERRAIN = ("wall", "hole", "basemap")
+# 关卡级命令全集（引擎 load_level 由它自己处理，和 spawn 块无关）。
+# 减掉 OBJ_STARTS / OBJ_LATE，因为它们既可是关卡属性也可是对象属性的
+# （music / light），那两个由 _parse 里的对象分支优先判定。
+LEVEL_CMDS = (frozenset(HEADER_GRAPHICS) | frozenset(HEADER_SETTINGS)
+              | frozenset(HEADER_TERRAIN)) - frozenset(OBJ_STARTS) \
+    - frozenset(OBJ_LATE)
 
 
 # ---- 视频模式（引擎 openbor.c 的 video N 表，逐字核对过 v6391）----
@@ -1725,6 +2173,17 @@ class LevelObject:
         return _i(p[1][0]) if p and p[1] else None
 
     @property
+    def sealed(self):
+        """这个对象块是否已经 at 封口。
+
+        引擎里 at 就是落闸：CMD_LEVEL_AT 把 spawn 排进队列后立刻
+        memset(&next, 0)，之后再出现什么行都不再属于它。所以 at 之后的
+        关卡级命令（order / wall / bgspeed…）应当归关卡，而不是被这个
+        对象吞掉。
+        """
+        return "at" in self.props
+
+    @property
     def coords(self):
         """(x, z, a)；没有 coords 行返回 None。x 是相对屏幕（滚动位置）的。"""
         p = self.props.get("coords")
@@ -1758,6 +2217,21 @@ class LevelObject:
     def z(self):
         c = self.coords
         return None if c is None else c[1]
+
+    @property
+    def abs_z(self):
+        """纵向卷轴关卡里沿**延伸方向**（深度）的绝对坐标 = at + coords.z。
+
+        引擎实据：up/down（电梯关）里 `level->pos = advancey`，at 就是镜头
+        沿深度走过的距离；而 spawn 出来的实体 z 是**屏幕内**的 z ——
+        `gfx_y_offset -= advancey` 那行对 UP/DOWN 是被注释掉的，
+        实体生死也按 0~vRes 判（engine_openbor.c 20418）。
+        所以世界 z = at + coords.z，和横向关卡的 abs_x = at + coords.x 对称。
+        """
+        c = self.coords
+        if c is None:
+            return None
+        return (self.at or 0) + c[1]
 
     @property
     def title(self):
@@ -1824,29 +2298,45 @@ class LevelDoc:
         self._rev += 1
         cur = None
         in_obj = False
-        script = None
+        # #165：script / end_script 全局配对 —— 按行内标记扫描，状态跨
+        # 对象边界延续；end_script 不必独占一行，可与 script 同一行前后。
+        raws = [ln.raw for ln in self.lines]
+        flags = script_line_flags(raws)
+        spans = script_spans(raws)
         for i, ln in enumerate(self.lines):
+            if flags[i]:
+                continue
             c, a = ln.cmd(), ln.args()
-            if script is not None:
-                if c.startswith("@end_script"):
-                    if cur is not None:
-                        cur.script = (script, i)
-                    script = None
-                continue
-            if c.startswith("@script") or (
-                    c == "script" and a and str(a[0]).lower()
-                    .startswith("@script")):
-                script = i
-                continue
             if c in OBJ_STARTS or (in_obj and c in OBJ_LATE):
                 in_obj = True
                 cur = LevelObject(c, a, i)
                 self.objects.append(cur)
                 continue
+            # 关卡级命令：对象还没 at 封口时它可能是这个对象的属性
+            # （比如 spawn 块里的 aggressive / speed），一旦 at 落了闸，
+            # 后面再出现就一律是关卡属性 —— 引擎就是这么读的。
+            # 少了这一步，2st-3.txt 那种「order 写在 spawn 之后」的关卡
+            # 会把 order / wall / bgspeed 全吞进上一个 spawn，
+            # 结果 panel_order() 为空、整张 panel 不显示。
+            if c in LEVEL_CMDS and (cur is None or cur.sealed
+                                    or cur.cmd not in ENTITY_STARTS):
+                self.props.setdefault(c, []).append((i, a))
+                continue
             if cur is not None:
                 cur.add(i, c, a)
             elif c:
                 self.props.setdefault(c, []).append((i, a))
+        # #165：把每个脚本块挂到它之前最近的那个对象上（旧语义是块结束时
+        # 给 cur 赋值；全局配对后统一在这里做，跨对象也没问题）。
+        for a, b, _closed in spans:
+            owner = None
+            for o in self.objects:
+                if o.line <= a:
+                    owner = o
+                else:
+                    break
+            if owner is not None:
+                owner.script = (a, b)
 
     # ---------------- 属性 ----------------
     def prop(self, cmd):
@@ -2325,6 +2815,21 @@ class LevelDoc:
             total += 320
         return max(320, total)
 
+    def travel_length(self, vres=240.0):
+        """沿**卷轴方向**的关卡总长（纵向卷轴用）：最大世界 z + 一屏高。
+
+        纵向关卡不按 panel 图宽累加（那只有一屏宽），而是按 at（深度进度）
+        堆出来的总深度。vres 传游戏画面高，末尾留一屏给最后一组。
+        """
+        m = 0.0
+        for o in self.objects:
+            if o.at is not None:
+                m = max(m, float(o.at))
+            az = o.abs_z
+            if az is not None:
+                m = max(m, float(az))
+        return max(320.0, m + float(vres))
+
     def _fallback_length(self):
         m = 320
         for o in self.objects:
@@ -2637,10 +3142,9 @@ def paint(p, img, tl, scale, spec):
 # 原 bor_sim.py
 # ====================================================================
 
-# 每帧速度衰减的默认重力（px / 帧²）。没有 jumpframe 时用不到。
-DEFAULT_GRAVITY = 0.8
-# 有 jumpframe 时按初速定标，让典型滞空时间落在 20~26 帧左右
-_AIR_FRAMES = 12.0
+# 引擎默认 level gravity：每个 10ms 模拟刻下坠 0.1（GAME_SPEED=200，
+# 引擎每个 5ms 刻 y += vy*0.5、vy += gravity*0.5，换算而来）
+DEFAULT_GRAVITY = 0.1
 
 _NUM_RE = re.compile(r"^-?\d+(\.\d+)?$")
 # C 脚本里的 spawn("Name") / spawn(Name)
@@ -2662,6 +3166,8 @@ def _i(v, d=0):
         return int(float(v))
     except (TypeError, ValueError):
         return d
+
+
 
 
 def anim_cmd_args(anim, cmd):
@@ -2747,6 +3253,149 @@ def jump_cmds(anim):
     return out
 
 
+# ------------------------------------------------------------ 摔技（slam）
+# escript.c 里和摔技相关的那批函数。判据是**调用了哪个函数**，不是
+# “有没有引 escript.c”——同样的函数也可能被定义在别的 .c / .h 里。
+# 分类：start=起摔 / hold=摆位 / move=避墙 / end=收尾 / victim=受击方自己
+# 键一律小写（脚本函数名大小写敏感，这里认小写形式），第 4 项是显示用的原名
+SLAM_FUNCS = {
+    "slamstart":   ("start", [],
+                    "抓技摔起始：damageentity(target,self,0,1,ATK_NORMAL7)",
+                    "slamstart"),
+    "slamstart2":  ("start", [],
+                    "非抓技摔起始：目标取 opponent，其余同 slamstart",
+                    "slamstart2"),
+    "slamstart3":  ("start", [],
+                    "同 slamstart2；目标是障碍时改播 pain 并解绑",
+                    "slamstart3"),
+    # escript.c 里另有一类摔技不用 slamstart 起手，而是先 lock() 把目标
+    # 写进 entityvar0，再靠 position / finish 完成（#143）。它们只建立
+    # 「谁被抓」的锁定关系，**不**调 damageentity、不切受击方 fall7。
+    "lock":       ("start", [],
+                    "锁定目标：取 grabbing / opponent 写进 entityvar0；"
+                    "不造成伤害、不切 fall7（lock() = lockEntity(1)）",
+                    "lock"),
+    "lockentity": ("start", ["Noair"],
+                    "同 lock；Noair=1 时目标离地（a != base）就不锁，"
+                    "施技者改播 idle",
+                    "lockEntity"),
+    "position":    ("hold", ["Frame", "dx", "dy", "dz", "face"],
+                    "把目标定在第 Frame 帧，并绑定到自己身上", "position"),
+    "depost":      ("hold", ["Gr"],
+                    "解绑；Gr=1 时把目标压回地面（清掉高度）", "depost"),
+    "clearslam":   ("hold", [],
+                    "解绑并把目标丢在自己旁边（左右各找一个不撞墙的位）",
+                    "clearSlam"),
+    "staydown":    ("hold", [], "让目标继续躺地 400 厘秒（4 秒）",
+                    "stayDown"),
+    "antiwall":    ("move", ["Dist", "Move", "Distz"],
+                    "前方有墙就把自己挪开（施技者自己用）", "antiwall"),
+    "finish":      ("end", ["Damage", "Type", "x", "y", "z", "Face"],
+                    "摔技收尾：伤害 + 抛飞（y=高度 x=水平 z=深度）",
+                    "finish"),
+    "throw":       ("end", ["Damage", "Type", "Vx", "Vy", "Vz", "Face"],
+                    "投技收尾：挂 damage_on_landing 再抛飞（Vy=高度）",
+                    "throw"),
+    "thrown":      ("victim", [],
+                    "受击方：进入被抛状态；血量为 0 时改播 fall", "thrown"),
+    "dethrown":    ("victim", [], "受击方：结束被抛状态", "dethrown"),
+    "land":        ("victim", [], "受击方：落地播 land；血量为 0 则直接死",
+                    "land"),
+    "slammed":     ("victim", ["Damage"],
+                    "受击方：给自己造成伤害并小抛一下（摔地自伤）",
+                    "slammed"),
+    "clearl":      ("end", [], "清空所有局部变量（摔技流程收尾）",
+                    "clearL"),
+}
+
+
+def slam_label(key):
+    """摔技函数的显示名（clearl → clearL）。"""
+    spec = SLAM_FUNCS.get((key or "").lower())
+    return spec[3] if spec and len(spec) > 3 else (key or "")
+
+# 起摔函数名：slamstart 后面可以跟任意数字（slamstart2 / slamstart3 / …）
+_SLAM_START_RE = None
+
+
+def _slam_start_re():
+    global _SLAM_START_RE
+    if _SLAM_START_RE is None:
+        import re
+        _SLAM_START_RE = re.compile(r"^slamstart\d*$")
+    return _SLAM_START_RE
+
+
+def slam_func_key(name):
+    """函数名 → SLAM_FUNCS 里的键（小写，含 slamstartN 变体）；不是摔技函数返回 None。"""
+    if not name:
+        return None
+    key = str(name).strip().lower()
+    if key in SLAM_FUNCS:
+        return key
+    if _slam_start_re().match(key):
+        return key          # slamstart4 / slamstart10 … 也按起摔算
+    return None
+
+
+def slam_func_in_text(text):
+    """从一段脚本正文里挑出摔技函数调用名（@script 块用）。"""
+    if not text:
+        return []
+    import re
+    out = []
+    for m in re.finditer(r"\b([A-Za-z_][A-Za-z_0-9]*)\s*\(", text):
+        k = slam_func_key(m.group(1))
+        if k and k not in out:
+            out.append(k)
+    return out
+
+
+def anim_slam_calls(anim):
+    """摔技调用清单 [{frame, where, func, args, line}]。
+
+    frame —— 属于第几帧（-1 = anim 级，写在第一帧之前）
+    where —— "@cmd" / "script"
+    line  —— 在 anim.lines 里的行号（script 块取 @script 那一行）
+    """
+    if anim is None:
+        return []
+    out = []
+    frames = anim.frames()
+    for fi, fr in enumerate(frames):
+        for li in fr.get("atcmd") or []:
+            if not (0 <= li < len(anim.lines)):
+                continue
+            t = anim.lines[li].tokens()
+            if len(t) < 2:
+                continue
+            key = slam_func_key(t[1])
+            if key:
+                out.append({"frame": fi, "where": "@cmd", "func": key,
+                            "args": list(t[2:]), "line": li})
+        sc = fr.get("script")
+        if sc:
+            for li in range(max(0, sc[0]), min(len(anim.lines), sc[1] + 1)):
+                for key in slam_func_in_text(anim.lines[li].raw):
+                    out.append({"frame": fi, "where": "script",
+                                "func": key, "args": [], "line": li})
+    return out
+
+
+def anim_is_slam(anim):
+    """这个动画是不是摔技：调用了 slamstart 系列，或 lock / lockEntity
+    这类抓取锁定函数。
+
+    escript.c 里有一批摔技是纯 lock 起手的（没有 slamstart，靠
+    lock + position + finish 完成），只认 slamstart 会把它们漏掉。
+    """
+    for c in anim_slam_calls(anim):
+        f = c["func"]
+        if f.startswith("slamstart") or f in ("lock", "lockentity"):
+            return True
+    return False
+
+
 class MotionTrack:
     """把动画逐帧展开成位移 / 跳跃高度。
 
@@ -2758,6 +3407,19 @@ class MotionTrack:
     """
 
     def __init__(self, anim, gravity=None):
+        """引擎实据（engine_openbor.c，GAME_SPEED=200，游戏刻 = 5ms）：
+
+        - 每个 5ms 刻：y += velocity.y*100/GAME_SPEED；vy += level_gravity
+          *100/GAME_SPEED。换算到本模拟的 10ms 刻（= 2 个游戏刻）：
+          **y += vy；vy -= 0.1**（默认 level gravity = 0.1）。
+        - jumpframe 的 vy 是初速（jumpheight 默认 4）：vy0=4 → 跳高
+          5*vy0² = 80px、滞空 0.8 秒，和游戏里一致。
+        - jumpframe 的 vx / vz 是**每游戏刻**的位移：每 10ms 刻位移
+          = vx（引擎里乘 100/GAME_SPEED=0.5，再 ×2 刻）。
+        - move 命令：换帧的那个刻一次性位移 move.x（engine 里
+          update_frame 时 movex += move.x，movex 每 tick 清零）。
+          所以按帧粒度累计就是每帧 + move.x。
+        """
         self.anim = anim
         frames = anim.frames()
         n = len(frames)
@@ -2767,10 +3429,12 @@ class MotionTrack:
         jf = j["jump"]
         drop, land = j["drop"], j["land"]
         vy0 = jf[1] if jf else 0.0
-        if gravity is None:
-            gravity = (max(0.05, vy0 / _AIR_FRAMES) if vy0 > 0
-                       else DEFAULT_GRAVITY)
-        self.gravity = gravity
+        if vy0 <= 0:
+            # 引擎：vy 没写（≤0）时按 jumpheight 补——player 减半，
+            # enemy/npc 用全值；这里取不到类型，用默认 jumpheight=4
+            vy0 = 4.0
+        self.gravity = DEFAULT_GRAVITY if gravity is None else gravity
+        g = self.gravity
         x = z = y = 0.0
         vy = 0.0
         air = False
@@ -2792,24 +3456,32 @@ class MotionTrack:
             # 记录本帧的显示状态：第 0 帧永远在起点
             steps.append((x, z, y, air, just_landed))
             just_landed = False
-            # —— 本帧持续期间走掉的路 ——
+            # —— 本帧持续期间（d 个 10ms 刻）——
+            d = delay_of(frames[i]) if i < n else 10
             vx, vz = vels[i] if i < len(vels) else (0.0, 0.0)
             if air and jf is not None:
-                # 空中：jumpframe 的 vx / vz 覆盖 move 系（OpenBOR 行为）
+                # 空中：jumpframe 的 vx / vz 覆盖 move 系（OpenBOR 行为），
+                # 单位是“每游戏刻”，一个 10ms 刻走 vx
                 if jf[2]:
                     vx = jf[2]
                 if jf[3]:
                     vz = jf[3]
-            x += vx
-            z += vz
-            y += vy
-            vy -= gravity
-            if y <= 0.0:
-                if air:
-                    just_landed = True
-                y = 0.0
-                vy = 0.0
-                air = False
+            if air:
+                x += vx * d
+                z += vz * d
+                for _k in range(d):
+                    y += vy
+                    vy -= g
+                    if y <= 0.0:
+                        y = 0.0
+                        vy = 0.0
+                        air = False
+                        just_landed = True
+                        break
+            else:
+                # 地面：move 只在换帧时刻一次性生效
+                x += vx
+                z += vz
         self.steps = steps
 
     def __len__(self):
