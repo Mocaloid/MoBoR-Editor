@@ -6,26 +6,30 @@
 生成点的 `coords x z a` 里 x 相对屏幕，真正的关卡位置 = `at` + x。
 """
 import os
+import difflib
 
-from PyQt5.QtCore import QPointF, QRectF, Qt
+from PyQt5.QtCore import QEvent, QPointF, QRectF, Qt
 from PyQt5.QtGui import (QBrush, QColor, QCursor, QFont, QFontMetrics,
                          QPainter, QPen, QPixmap, QPolygonF, QTextCursor)
-from PyQt5.QtWidgets import (QApplication, QCheckBox, QFileDialog,
-                             QFormLayout, QGroupBox, QHBoxLayout,
-                             QInputDialog, QLabel, QLineEdit,
+from PyQt5.QtWidgets import (QAbstractItemView, QApplication, QCheckBox,
+                             QComboBox, QDialog, QDialogButtonBox,
+                             QFileDialog, QFormLayout, QGroupBox, QHBoxLayout,
+                             QHeaderView, QInputDialog, QLabel, QLineEdit,
                              QMenu, QMessageBox,
-                             QPushButton, QSpinBox, QSplitter, QTextEdit,
+                             QPushButton, QSpinBox, QSplitter, QTableWidget,
+                             QTableWidgetItem, QTextEdit, QToolTip,
                              QTreeWidget, QTreeWidgetItem, QVBoxLayout,
                              QWidget)
 
 import bor_data as bl
 from bor_data import openbor
-from bor_view import BorHighlighter, BorTextEdit
-from core import QSS, iu
+from bor_view import BorHighlighter, BorTextEdit, make_btn
+from core import QSS, iu, FLASH_ADD, FLASH_DEL, FLASH_MOD
 
 SCREEN_W = 320          # 画面兜底宽（真实尺寸看 video.txt → canvas.vw()）
 SCREEN_H = 240          # 画面兜底高（真实尺寸看 video.txt → canvas.vh()）
 COL_ROW_H = 44          # 按组排列模式：一行的高度（屏幕 px，文字为主）
+NOGROUP = -1            # 「无组」伪组：排在任何 group 之前的那些实体
 COL_TOP = 46            # 按组排列模式：第一行距画布顶的最小距离
                          # （实际取 max(COL_TOP, zmax线以下)，实体条排在场景画面下方）
 COL_SIDE = 132          # 纵向卷轴的按组排列：左侧标记条栏的宽度
@@ -33,15 +37,26 @@ THUMB_W = 56            # 按组排列模式：辅助缩略图的最大宽
 THUMB_H = 40            # 按组排列模式：辅助缩略图的最大高
 ITEM_TH_W = 56          # 属性面板 item 缩略图的最大宽
 ITEM_TH_H = 40          # 属性面板 item 缩略图的最大高
+RULER_H = 18            # 4.10 底部标尺带高度（放在组信息标签下方）
+SNAP_PX = 10.0          # 4.10 拖标签时吸到已有标签的屏幕距离阈值
+DETACH_PX = 22.0        # 4.10 同 at 标签要拖多远才脱离原地
 Z_BAND_COLOR = QColor(120, 220, 150)
 WALL_COLOR = QColor(90, 170, 255)
 HOLE_COLOR = QColor(255, 120, 110)
 MARK_COLOR = QColor(255, 205, 90)
 SEL_COLOR = QColor(255, 120, 60)
 WARN_COLOR = QColor(255, 110, 90)       # z 越界
+SEL_GROUP_COLOR = QColor(255, 214, 74)  # 底部轴上“当前只看这个组”的亮色
+SEL_GROUP_EDGE = QColor(255, 255, 255)  # 那一格的粗边框
 ERR_BG = QColor(255, 96, 96, 70)        # 文本编辑器里的错误行底色（红）
 NOTE_BG = QColor(255, 205, 90, 60)      # 文本编辑器里的提醒行底色（黄）
 MARK_DIM = QColor(120, 128, 138)        # 结构子段（scene/end…）的灰字
+# 4.2 结构字段按类型着色：蓝 / 洋红 / 绿，一眼分清 next / end / scene
+SUB_COLORS = {
+    "next": QColor(96, 165, 250),
+    "end": QColor(226, 120, 220),
+    "scene": QColor(110, 210, 160),
+}
 
 # ---- 关卡文本编辑器的关键字配色（借 BorHighlighter 的三类颜色）----
 LEVEL_OBJ_KWS = frozenset(
@@ -73,6 +88,10 @@ class LevelHighlighter(BorHighlighter):
 class LevelMapCanvas(QWidget):
     """横轴 = 关卡长度 x，纵轴 = 深度 z（从屏幕顶往下）。"""
 
+    # #152：竖版卷轴里 panel / 墙 / z 带钉屏幕时用的 scroll_z 基准。
+    # 与 fit() 的初始视口一致，保证关卡起点 z=0 的地面和实体标记对齐。
+    GROUND_SCROLL_Z = -10.0
+
     def __init__(self, panel):
         super().__init__()
         self.panel = panel
@@ -88,10 +107,11 @@ class LevelMapCanvas(QWidget):
         self.sel = None              # 选中的对象下标
         self.group_sel = None        # 只看某一个 group（下标；None = 全部）
         self.wall_sel = None         # 选中的 wall 行号（None = 没选）
+        self.para_follow = True      # 视差跟随：全景模式视野位置 = 摄像机
         self.wall_draw = False       # 画墙模式：空白处拖出一个矩形即新建 wall
         self.wall_preview = None     # 画墙时的预览矩形 (x0, z0, x1, z1)（关卡坐标）
         self.show_viewbox = False    # 画面范围框默认不显示（按钮可开）
-        self.show_wall_alt = True    # 画墙的 alt 高度带（按钮可关）
+        self.show_wall_alt = True    # 墙高恒显示（4.5 删掉了「墙高」开关）
         self.vb_pos = None           # 画面框在关卡里的位置 (x, z)（滚动轴坐标；
                                      # None = 还没拖过，取关卡起点）
         self._mid_line = None        # 中键点出的竖线位置（at），画到菜单关掉
@@ -105,6 +125,13 @@ class LevelMapCanvas(QWidget):
         self._checker = None
 
     # ---- 坐标 ----
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        # 「显示全部」按钮浮在画布底部中间，跟着窗口走
+        p = getattr(self.panel, "btn_all", None)
+        if p is not None and p.isVisible():
+            self.panel._place_btn_all()
+
     @property
     def doc(self):
         return self.panel.doc
@@ -119,8 +146,51 @@ class LevelMapCanvas(QWidget):
         return (p.x() / self.zoom + self.scroll_x,
                 p.y() / self.zoom + self.scroll_z)
 
+    # ---- #152 竖版卷轴的「地面层」坐标系 ----
+    def vert(self):
+        """当前是不是纵向卷轴（up / down）：地面层要钉屏幕。"""
+        d = self.doc
+        return bool(d is not None and d.scroll_dir()[1])
+
+    def sy_ground(self, z):
+        """panel / 墙 / zmin~zmax 的屏幕 y。
+
+        横版：就是 sy()，整片地面随视口一起滚。
+        竖版（#152）：三者相对 panel 静止、纵向钉屏幕（不随 scroll_z
+        深度滚动），只有 x 走 sx() 随水平拖动左右动；深度的推进只由
+        background / bglayer 的视差体现。
+        """
+        if self.vert():
+            return (z - self.GROUND_SCROLL_Z) * self.zoom
+        return self.sy(z)
+
+    def to_level_ground(self, p):
+        """sy_ground 的反函数：竖版地面层的命中 / 拖动写回用。"""
+        if self.vert():
+            return (p.x() / self.zoom + self.scroll_x,
+                    p.y() / self.zoom + self.GROUND_SCROLL_Z)
+        return self.to_level(p)
+
+    def bg_size(self):
+        """一份背景图的 (宽, 高)；取不到就退回一屏尺寸。
+
+        #152：竖版画面框的水平移动范围按「一份背景宽度」算，
+        和横版按「一份背景高度」对称。
+        """
+        d = self.doc
+        if d is None:
+            return (self.vw(), self.vh())
+        rel = d.bg_path()
+        im = self.img(rel) if rel else None
+        if im is None or im.width() < 1:
+            return (self.vw(), self.vh())
+        return (float(im.width()), float(im.height()))
+
     def view_w(self):
         return self.width() / self.zoom
+
+    def view_h(self):
+        return self.height() / self.zoom
 
     def img(self, rel, force_alpha=True):
         """按相对路径取图（带缓存）。
@@ -160,17 +230,25 @@ class LevelMapCanvas(QWidget):
         if d is None:
             return
         zmin, zmax, _ = d.z_range()
-        L = max(320.0, d.length(self.panel.root_dirs))
-        H = self.panel.view_height()
-        H = max(H, zmax + 40)
+        _sd, vert = d.scroll_dir()
+        if vert:
+            # 纵向卷轴：关卡沿**深度**延伸，画布纵轴 = 延伸方向（at+z），
+            # 横轴只有一屏宽（video 宽）。所以“长度”按 at 堆出来的深度算，
+            # 不能再用 panel 图宽累加。
+            L = max(320.0, self.vw())
+            H = d.travel_length(self.vh())
+        else:
+            L = max(320.0, d.length(self.panel.root_dirs))
+            H = self.panel.view_height()
+            H = max(H, zmax + 40)
         self.zoom = max(0.02, min(2.0, (self.width() - 24) / L,
                                   (self.height() - 30) / max(60.0, H)))
         self.scroll_x = 0.0
         # 按组排列模式下背景 / panel 等地表元素**钉在这个位置上**：
         # 行的上下滚动由 row_scroll 负责，scroll_z 不再跟着动，
         # 不然一滚行整个背景就被推出画面了（看着像“选组后背景消失”）。
-        self.scroll_z = -10.0
         self.row_scroll = 0.0
+        self.scroll_z = self.GROUND_SCROLL_Z
         self.update()
 
     def goto_screen(self, pos):
@@ -230,7 +308,41 @@ class LevelMapCanvas(QWidget):
             self._draw_screen_band(p)
         if self.layout == "col":
             self._draw_rowscroll(p)      # 行滚动条（实体太多时出现）
+        # 4.10 标尺挪到画布底部（组信息标签下方），不再和左上角 HUD 重合
+        self._draw_ruler(p, zmax)
         self._draw_hud(p, zmin, zmax)
+
+    def _draw_ruler(self, p, zmax):
+        """4.10 底部标尺：横向卷轴按关卡长度 / at 标数字。
+
+        以前刻度数字画在画布最顶上（y=2），和左上角 HUD 挤成一团；
+        现在单独铺一条不透明带子压在最底下，正好在组信息标签下方，
+        核对各组 at 时一眼就能对上。纵向卷轴的刻度跟着横线走，
+        这里只在带上给一句说明。
+        """
+        H = float(self.height())
+        top = H - RULER_H
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(18, 20, 26, 215))
+        p.drawRect(QRectF(0, top, float(self.width()), RULER_H))
+        _sd, vert = self.doc.scroll_dir()
+        if vert:
+            p.setPen(QColor(185, 192, 205))
+            p.drawText(QRectF(4, top, 260, RULER_H),
+                       Qt.AlignLeft | Qt.AlignVCenter,
+                       "纵向卷轴：刻度＝at / 深度（见左侧横线）")
+            return
+        step = 320 if self.zoom < 0.35 else 160
+        x = int(self.scroll_x // step) * step
+        while x < self.scroll_x + self.view_w() + step:
+            sx = self.sx(x)
+            if 0 <= sx <= self.width():
+                p.setPen(QPen(QColor(255, 255, 255, 70), 1))
+                p.drawLine(int(sx), int(top), int(sx), int(H))
+                p.setPen(QColor(220, 226, 238))
+                p.drawText(QRectF(sx + 2, top, 60, RULER_H),
+                           Qt.AlignLeft | Qt.AlignVCenter, str(int(x)))
+            x += step
 
     # ---- 背景栈（引擎 draw_scrolled_bg 规则，逐字核对过 v6391 源码）----
     def vw(self):
@@ -246,13 +358,17 @@ class LevelMapCanvas(QWidget):
 
         - 画面框显示时 = 画面框位置（框里看到的和游戏一致）
         - 屏幕预览模式 = 当前那一屏的 x（z 摄像机在横向关卡里恒为 0）
-        - 其它（全景模式）= 关卡起点 (0, 0)：游戏刚开始时摄像机就在这，
-          视差层在画布上就有了确定位置 —— 拖动画布只是看，不是移动摄像机
+        - 全景模式开「视差跟随」= 当前视野位置：拖动画布时 background
+          按 ratio 半速跟着动、panel 钉死在关卡空间，一眼看出不同速
+          （关掉则恒为关卡起点 (0, 0)，两层都钉住）
         """
         if self.show_viewbox:
             return self.vb_value()
         if self.mode == "screen":
             return (self.scroll_x, 0.0)
+        if self.para_follow:
+            # fit() 把 scroll_z 设成 -10，这里补回来使基准仍是关卡原点
+            return (self.scroll_x, self.scroll_z + 10.0)
         return (0.0, 0.0)
 
     def _draw_bg_stack(self, p):
@@ -277,7 +393,11 @@ class LevelMapCanvas(QWidget):
         # panel 之下的：background / bglayer / 低 z 的 layer
         for it in infos:
             if it["sortz"] < panel_z:
-                im = self.img(it["path"], force_alpha=bool(it["transbg"]))
+                # background / bglayer 也抠色表第 1 色（和 panel 一样），
+                # 不然底图会糊成一整块纯色挡住 panel。很多 mod 拿
+                # bglayer 当 background 用，两者必须同样处理（4.16-138）。
+                im = self.img(it["path"], force_alpha=bool(it["transbg"])
+                              or it["kind"] in ("background", "bglayer"))
                 self._draw_layer_tiles(p, im, it, camx, camz, opacity)
         self._draw_panels(p)
         # panel 之上：fglayer / 高 z 的 layer（引擎里它们排在实体前后之间，
@@ -297,12 +417,28 @@ class LevelMapCanvas(QWidget):
         th = (im.height() + it["zs"]) * z
         if tw < 1 or th < 1:
             return
-        A = self.sx(it["xoff"] + it["xr"] * camx)
-        B = self.sy(it["zoff"] + it["zr"] * camz)
+        xr, zr = it["xr"], it["zr"]
+        # 4.16-138 background **和 bglayer** 都是「全屏背景层」：视差只
+        # 留在卷轴方向上，另一根轴必须与拖动同速（ratio=0 ⇒ 钉在关卡
+        # 空间、随 scroll 一起走），不能是缺省的 0.5 半速。
+        # 以前只给 background 做了这个收轴：横向卷轴时 bglayer 的 zr=0.5
+        # 让它在竖直方向半速、甚至 ratio=1 时整张钉死在屏幕上，表现就是
+        # 用户报的「完全静止或几乎不动 / 竖直方向不随拖动跟着走」。
+        if it["kind"] in ("background", "bglayer"):
+            _sd, vert = self.doc.scroll_dir()
+            if vert:
+                xr = 0.0          # 纵向卷轴：横向同速
+            else:
+                zr = 0.0          # 横向卷轴：纵向同速
+        A = self.sx(it["xoff"] + xr * camx)
+        B = self.sy(it["zoff"] + zr * camz)
         W, H = float(self.width()), float(self.height())
         iw, ih = im.width() * z, im.height() * z
-        # 横向：无限 → 铺满视野；有限 → 只画第 0..xrep-1 张
-        if it["xrep"] < 0:
+        # 全屏背景层永远铺满整个画布（拖到远处也不会缺一块）。
+        # bglayer 也算：以前它只铺「摄像机那一屏高」，拖远了看着就像
+        # 背景钉在屏幕上不动（4.16-138）。其它层照旧按 xrep / zrep 排。
+        full = it["kind"] in ("background", "bglayer")
+        if it["xrep"] < 0 or full:
             k0 = int((0.0 - A) // tw) - 1
             k1 = int((W - A) // tw) + 1
         else:
@@ -319,8 +455,11 @@ class LevelMapCanvas(QWidget):
             # 纵向：无限 → 铺满**一屏**（引擎把 offset 预移 20000 张再
             # 取模，屏幕内纵向无限平铺，但屏外永远看不到 → 画布上也只
             # 铺 [摄像机z, 摄像机z+屏高] 这段，免得整个画布被重复图淹没）；
-            # 有限 → 只往下铺 zrep 张
-            if it["zrep"] < 0:
+            # 有限 → 只往下铺 zrep 张；background 则铺满整个画布高
+            if full:
+                m0 = int((0.0 - B) // th) - 1
+                m1 = int((H - B) // th) + 1
+            elif it["zrep"] < 0:
                 band0 = self.sy(camz)
                 band1 = self.sy(camz + self.vh())
                 m0 = int((band0 - B) // th) - 1
@@ -354,6 +493,11 @@ class LevelMapCanvas(QWidget):
         old = p.opacity()
         if self.mode == "map":
             p.setOpacity(0.9)
+        # #152：panel **唯一一份**、纵向钉屏幕（不随 scroll_z 深度滚），
+        # 但可以随水平拖动左右动（x 走 sx()）。深度推进只体现在
+        # background / bglayer 的视差上，不是把地面沿深度复制多份。
+        # （#145 的 row * step 平铺已被用户否决，勿回退。）
+        y = self.sy_ground(0.0)
         for slot, ch in enumerate(order.lower()):
             k = ord(ch) - 97
             im = ims.get(k)
@@ -362,8 +506,12 @@ class LevelMapCanvas(QWidget):
             # panel 也要抠 index 0：OpenBOR 里 8 位图的首色恒为透明键，
             # 关卡面板常用它标出“这里不是地面”（不抠会糊成一整块纯色）
             x = self.sx(pw * slot)
-            if x + im.width() * z > 0 and x < self.width():
-                p.drawImage(QRectF(x, self.sy(0), im.width() * z,
+            ok = (x + im.width() * z > 0 and x < self.width())
+            if self.vert():
+                ok = ok and (y + im.height() * z > 0
+                             and y < self.height())
+            if ok:
+                p.drawImage(QRectF(x, y, im.width() * z,
                                    im.height() * z), im)
         if self.mode == "map":
             p.setOpacity(old)
@@ -376,6 +524,10 @@ class LevelMapCanvas(QWidget):
         fps = d.frontpanel_paths()
         if not fps:
             return
+        # 视差只留在卷轴方向：横向卷轴纵向同速（B 本来就是 1:1 跟 camz），
+        # 纵向卷轴则横向同速（x 系数用 +1 而不是引擎的 -0.4）
+        _sd, vert = d.scroll_dir()
+        xratio = 0.0 if vert else -0.4
         n = len(fps)
         z = self.zoom
         old = p.opacity()
@@ -387,8 +539,9 @@ class LevelMapCanvas(QWidget):
                     continue
                 w = float(im.width())
                 iw, ih = w * z, im.height() * z
-                A = self.sx(idx * w - 0.4 * camx)
-                B = self.sy(camz)
+                A = self.sx(idx * w + xratio * camx)
+                #B = self.sy(camz)
+                B = self.sy(0.0)
                 tw = (w + (n - 1) * w) * z     # 瓦片宽 = 图宽 + spacing
                 if tw < 1:
                     continue
@@ -403,7 +556,8 @@ class LevelMapCanvas(QWidget):
             p.setOpacity(old)
 
     def _draw_zband(self, p, zmin, zmax):
-        y0, y1 = self.sy(zmin), self.sy(zmax)
+        # #152：竖版里 z 带相对 panel 静止，用地面层坐标（不随 scroll_z 滚）
+        y0, y1 = self.sy_ground(zmin), self.sy_ground(zmax)
         p.setPen(Qt.NoPen)
         p.setBrush(QColor(120, 220, 150, 34))
         p.drawRect(QRectF(0, y0, self.width(), max(2.0, y1 - y0)))
@@ -432,17 +586,42 @@ class LevelMapCanvas(QWidget):
 
     def _draw_grid(self, p, zmax):
         step = 320 if self.zoom < 0.35 else 160
+        _sd, vert = self.doc.scroll_dir()
+        if vert:
+            # 纵向卷轴：粗线是**横线**（沿延伸方向，标的是 at/深度），
+            # 细线是竖线（屏幕里的 x），跟横向关卡反过来
+            z0 = int(self.scroll_z // step) * step
+            z = z0
+            while z < self.scroll_z + self.view_h() + step:
+                sy = self.sy(z)
+                if 0 <= sy <= self.height():
+                    p.setPen(QPen(QColor(255, 255, 255, 40), 1))
+                    p.drawLine(0, int(sy), self.width(), int(sy))
+                    if step >= 320 or self.zoom > 0.2:
+                        p.setPen(QColor(190, 196, 208))
+                        p.drawText(QRectF(2, sy - 14, 60, 13),
+                                   Qt.AlignLeft | Qt.AlignVCenter,
+                                   str(int(z)))
+                z += step
+            gx = 20
+            x0 = 0.0
+            while x0 <= self.view_w() + gx:
+                sx = self.sx(x0)
+                if 0 <= sx <= self.width():
+                    p.setPen(QPen(QColor(255, 255, 255, 26), 1))
+                    p.drawLine(int(sx), 0, int(sx), self.height())
+                x0 += gx
+            return
         x0 = int(self.scroll_x // step) * step
         x = x0
         while x < self.scroll_x + self.view_w() + step:
             sx = self.sx(x)
             if 0 <= sx <= self.width():
                 p.setPen(QPen(QColor(255, 255, 255, 40), 1))
-                p.drawLine(int(sx), 0, int(sx), self.height())
-                if step >= 320 or self.zoom > 0.2:
-                    p.setPen(QColor(190, 196, 208))
-                    p.drawText(QRectF(sx + 2, 2, 60, 13),
-                               Qt.AlignLeft | Qt.AlignVCenter, str(int(x)))
+                p.drawLine(int(sx), 0, int(sx),
+                           self.height() - RULER_H)
+                # 4.10 刻度数字不再画在顶上（会和 HUD 重合），
+                # 统一交给底部标尺带 _draw_ruler 画。
             x += step
         gz = 20
         z0 = 0
@@ -489,7 +668,7 @@ class LevelMapCanvas(QWidget):
         c = self.wall_corners(a)
         if c is None:
             return
-        base = [(self.sx(x), self.sy(z)) for x, z in c]
+        base = [(self.sx(x), self.sy_ground(z)) for x, z in c]
         up = alt * self.zoom                     # 高度 → 屏幕上的往上位移
         top = [(x, y - up) for x, y in base]
         # 四条侧棱
@@ -535,7 +714,7 @@ class LevelMapCanvas(QWidget):
         c = self.wall_corners(a)
         if c is None:
             return None
-        return [QPointF(self.sx(x), self.sy(z)) for x, z in c]
+        return [QPointF(self.sx(x), self.sy_ground(z)) for x, z in c]
 
     def wall_at(self, pos):
         """鼠标落在哪个 wall 上（返回它的**行号**；面积小的优先，嵌套的选里面那个）。"""
@@ -566,7 +745,7 @@ class LevelMapCanvas(QWidget):
                 c = self.wall_corners(a)
                 if c is None:
                     return []
-                pts = [QPointF(self.sx(x), self.sy(z)) for x, z in c]
+                pts = [QPointF(self.sx(x), self.sy_ground(z)) for x, z in c]
                 mid = QPointF((pts[2].x() + pts[3].x()) / 2.0,
                               pts[2].y())            # 底边中点
                 return list(enumerate(pts)) + [(4, mid)]
@@ -620,8 +799,8 @@ class LevelMapCanvas(QWidget):
         if self.wall_preview is None:
             return
         x0, z0, x1, z1 = self.wall_preview
-        a = QPointF(self.sx(min(x0, x1)), self.sy(min(z0, z1)))
-        b = QPointF(self.sx(max(x0, x1)), self.sy(max(z0, z1)))
+        a = QPointF(self.sx(min(x0, x1)), self.sy_ground(min(z0, z1)))
+        b = QPointF(self.sx(max(x0, x1)), self.sy_ground(max(z0, z1)))
         p.setPen(QPen(WALL_COLOR.lighter(140), 2, Qt.DashLine))
         p.setBrush(QColor(WALL_COLOR.red(), WALL_COLOR.green(),
                           WALL_COLOR.blue(), 50))
@@ -699,16 +878,48 @@ class LevelMapCanvas(QWidget):
         o = d.objects[i]
         return o.at if o.at is not None else (o.abs_x or 0)
 
+    def _group_z(self, own, fallback):
+        """纵向卷轴：这一组对应的 at（深度）值，用来把行放到标尺位置。
+
+        组对象自己写了 at 就用它；无组 / 组没写 at 时退回该 spawn 的
+        at 或世界 z（abs_z），和横向卷轴的 _group_x 取法对称。
+        """
+        d = self.doc
+        if own is not None and 0 <= own < len(d.objects) \
+                and d.objects[own].at is not None:
+            return float(d.objects[own].at)
+        o = d.objects[fallback]
+        return float(o.at if o.at is not None else (o.abs_z or 0.0))
+
     def _gs(self):
-        """当前生效的 group 过滤（下标失效了就自动取消）。"""
+        """当前生效的 group 过滤（下标失效了就自动取消；NOGROUP = 无组伪组）。"""
         g = self.group_sel
         if g is None:
             return None
+        if g == NOGROUP:
+            # 无组伪组：没有无组实体了就自动取消
+            if self.doc is None or not self._ungrouped():
+                self.group_sel = None
+                return None
+            return NOGROUP
         if self.doc is None or not (0 <= g < len(self.doc.objects)) \
                 or self.doc.objects[g].cmd != "group":
             self.group_sel = None
             return None
         return g
+
+    def _ungrouped(self):
+        """无组实体的对象下标（任何 group 之前的 spawn）。"""
+        if self.doc is None:
+            return []
+        own = dict(self.doc.group_owner())
+        return [i for i, g in own.items()
+                if g is None and self.doc.objects[i].cmd == "spawn"]
+
+    def _in_group(self, i, g):
+        """生成点 i 是否属于过滤组 g（g == NOGROUP 表示「无组」伪组）。"""
+        own = self._owner_of(i)
+        return (own is None) if g == NOGROUP else (own == g)
 
     def _owner_of(self, i):
         """生成点 i 属于哪个 group（对象下标）；无组返回 None。"""
@@ -809,8 +1020,8 @@ class LevelMapCanvas(QWidget):
         for i, o in enumerate(d.objects):
             if o.cmd != "spawn" or o.coords is None:
                 continue
-            if gs is not None and self._owner_of(i) != gs:
-                continue          # 只看某一个 group
+            if gs is not None and not self._in_group(i, gs):
+                continue          # 只看某一个 group（含「无组」伪组）
             own = self._owner_of(i)
             if own in seen:
                 buckets[seen[own]][1].append(i)
@@ -821,9 +1032,16 @@ class LevelMapCanvas(QWidget):
         _sd, vert = d.scroll_dir()
         top = self._col_top()
         if vert:
-            # 纵向卷轴：一个组一行，组内按文件顺序从左往右排
-            for r, (_own, idxs) in enumerate(buckets):
-                y = top + r * (COL_ROW_H + 6) - self.row_scroll
+            # 4.16-137 纵向卷轴：每组的行按该组 at 落在标尺对应的 y 上
+            # （和横向卷轴按 at 排 x 对称），不再一行行紧凑叠在列表顶部。
+            # 同一 at 压了多个组时在 y 上错开 lane，避免叠成一坨。
+            lanes = {}
+            for _own, idxs in buckets:
+                g = self._group_z(_own, idxs[0])
+                lane = lanes.get(round(g), 0)
+                lanes[round(g)] = lane + 1
+                y = max(top, self.sy(g)) + lane * (COL_ROW_H + 6) \
+                    - self.row_scroll
                 x = COL_SIDE + 8 - self.scroll_x * self.zoom
                 for n, i in enumerate(idxs):
                     w = self._col_cell_w(fm, i, n)
@@ -868,15 +1086,21 @@ class LevelMapCanvas(QWidget):
         if self.layout == "col":
             return [(i, px, py) for i, px, py, _n in self._col_rows()]
         out = []
+        _sd, vert = d.scroll_dir()
         for i, o in enumerate(d.objects):
             if o.cmd != "spawn" or o.coords is None:
                 continue
             gs = self._gs()
-            if gs is not None and self._owner_of(i) != gs:
-                continue          # 只看某一个 group
-            out.append((i, self.sx(o.abs_x),
-                        self.sy((o.z or 0)
-                                - (o.coords[2] if o.coords else 0))))
+            if gs is not None and not self._in_group(i, gs):
+                continue          # 只看某一个 group（含「无组」伪组）
+            c = o.coords
+            h = c[2] if len(c) > 2 else 0.0
+            if vert:
+                # 纵向卷轴：横轴 = 屏幕里的 x，纵轴 = at + z（沿延伸方向铺开）
+                out.append((i, self.sx(c[0]),
+                            self.sy((o.abs_z or 0.0) - h)))
+            else:
+                out.append((i, self.sx(o.abs_x), self.sy((o.z or 0) - h)))
         return out
 
     def _col_order_of(self, i):
@@ -884,6 +1108,30 @@ class LevelMapCanvas(QWidget):
         if getattr(self, "_col_ord", None) is None:
             self._col_rows()
         return (self._col_ord or {}).get(i, 0)
+
+    def _order_drag_info(self):
+        """组内顺序拖拽的即时状态：(对象, 原序号, 目标序号, 同组成员)。
+
+        拖动中不改文件，只在这里算出「松手会落到第几位」；
+        目标位始终夹在同组范围内（不能借拖拽跨组）。
+        """
+        if not self._drag or self._drag[0] != "order" or self.doc is None:
+            return None
+        _, i, pstart, *rest = self._drag
+        curpos = rest[0] if rest else pstart
+        _sd, vert = self.doc.scroll_dir()
+        dd = (curpos.x() - pstart.x()) if vert \
+            else (curpos.y() - pstart.y())
+        steps = int(round(dd / float(COL_ROW_H)))
+        own = self._owner_of(i)
+        members = [k for k in self._col_cells
+                   if self._owner_of(k) == own]
+        members.sort(key=lambda k: self._col_ord.get(k, 0))
+        if i not in members:
+            return None
+        cur = members.index(i)
+        dst = max(0, min(len(members) - 1, cur + steps))
+        return i, cur, dst, members
 
     def _draw_objects(self, p):
         d = self.doc
@@ -898,12 +1146,19 @@ class LevelMapCanvas(QWidget):
         for i, px, py in self.spawn_places():
             o = d.objects[i]
             if i == self.sel and o.at is not None:
-                # at 位置画一条竖虚线，说明“滚到这里才生成”
+                # at 位置画一条虚线，说明“滚到这里才生成”
+                # （纵向卷轴是横线，横向卷轴是竖线）
                 p.setPen(QPen(QColor(255, 255, 255, 70), 1, Qt.DashLine))
-                p.drawLine(int(self.sx(o.at)), 0,
-                           int(self.sx(o.at)), self.height())
+                if self.doc.scroll_dir()[1]:
+                    p.drawLine(0, int(self.sy(o.at)), self.width(),
+                               int(self.sy(o.at)))
+                else:
+                    p.drawLine(int(self.sx(o.at)), 0,
+                               int(self.sx(o.at)), self.height())
             sp = QPointF(px, py)
-            warn = o.z_out(*d.z_range()[:2])
+            # #145 竖向卷轴不拿 zmin~zmax 判越界
+            warn = (not d.scroll_dir()[1]
+                    and o.z_out(*d.z_range()[:2]))
             bad = self._ent_bad(o.name)
             map_no = o.prop_int("map", 0)
             im, ox, oy, over, dms = self.panel.entity_spawn_view(
@@ -976,6 +1231,7 @@ class LevelMapCanvas(QWidget):
         """按组排列模式的单元格：缩略图（裁剪缩小）+「#n 名字」主信息。"""
         d = self.doc
         self._col_rows()                  # 顺便刷新 _col_cells
+        drag = self._order_drag_info()
         bot = self._col_bottom()
         for i, cell in self._col_cells.items():
             if cell.bottom() < 0 or cell.top() > bot:
@@ -984,10 +1240,16 @@ class LevelMapCanvas(QWidget):
             n = self._col_ord.get(i, 0)
             sel = (i == self.sel)
             bad = self._ent_bad(o.name)
-            p.setPen(QPen(SEL_COLOR if sel else QColor(255, 255, 255, 60),
-                          2 if sel else 1))
-            p.setBrush(QColor(92, 64, 44, 170) if sel
-                       else QColor(58, 64, 76, 150))
+            dragging = drag is not None and i == drag[0]
+            if dragging:
+                # 原位留下一个淡影子：告诉用户“它从这里被拿起来了”
+                p.setPen(QPen(QColor(255, 214, 74), 2, Qt.DashLine))
+                p.setBrush(QColor(255, 214, 74, 35))
+            else:
+                p.setPen(QPen(SEL_COLOR if sel else QColor(255, 255, 255, 60),
+                              2 if sel else 1))
+                p.setBrush(QColor(92, 64, 44, 170) if sel
+                           else QColor(58, 64, 76, 150))
             p.drawRect(cell)
             # 缩略图：裁过背景色的 idle 帧，缩进 THUMB_W×THUMB_H
             map_no = o.prop_int("map", 0)
@@ -1013,6 +1275,32 @@ class LevelMapCanvas(QWidget):
                               cell.width() - THUMB_W - 10, COL_ROW_H),
                        Qt.AlignLeft | Qt.AlignVCenter, txt)
 
+        if drag is not None:
+            # 目标位：亮色半透明“落点” + 一条插入线 + #旧 → #新。
+            i, cur, dst, members = drag
+            src = self._col_cells.get(i)
+            tgt = self._col_cells.get(members[dst])
+            if src is not None and tgt is not None:
+                ghost = QRectF(tgt)
+                p.setPen(QPen(QColor(255, 214, 74), 2))
+                p.setBrush(QColor(255, 214, 74, 55))
+                p.drawRect(ghost)
+                _sd, vert = d.scroll_dir()
+                p.setPen(Qt.NoPen)
+                p.setBrush(QColor(255, 255, 255, 220))
+                if vert:     # 纵向卷轴：一行内左右挪
+                    x = ghost.left() if dst <= cur else ghost.right()
+                    p.drawRect(QRectF(x - 2, ghost.top() - 2, 4,
+                                      ghost.height() + 4))
+                else:        # 横向卷轴：一列内上下挪
+                    y = ghost.top() if dst <= cur else ghost.bottom()
+                    p.drawRect(QRectF(ghost.left() - 2, y - 2,
+                                      ghost.width() + 4, 4))
+                p.setPen(QColor(255, 244, 180))
+                p.drawText(QRectF(ghost.left(), ghost.top() - 17,
+                                  ghost.width(), 15),
+                           Qt.AlignCenter, f"#{cur + 1} → #{dst + 1}")
+
     # ---- group / wait / light 标记 ----
     def marker_rows(self):
         """{at: [对象下标]}：同一个 at 上的标记，按 group → wait → 其它排。
@@ -1033,7 +1321,7 @@ class LevelMapCanvas(QWidget):
 
     def _marker_geom(self, at, row, n):
         """标记画的屏幕坐标：同一堆里从上往下排，最下面那个贴着底边。"""
-        y_base = self.height() - 26 - (n - 1) * 17
+        y_base = self.height() - RULER_H - 10 - (n - 1) * 17
         y_base = max(56, y_base)      # 别顶到左上角 HUD
         return y_base + row * 17
 
@@ -1051,6 +1339,13 @@ class LevelMapCanvas(QWidget):
         return QRectF(4, self._col_top() + k * 22 - self.row_scroll,
                       COL_SIDE - 8, 20)
 
+    def _vmarker_geom(self, at, row):
+        """纵向卷轴 + **实际位置**：标记条贴在左边，纵向跟着 at 走。
+
+        同一个 at 上有好几个标记（group + wait…）时从上往下错开 17px。
+        """
+        return self.sy(at) + row * 17
+
     def _group_mark(self, o, i):
         """group 标记的文字（带组号）与「首参数 ≠ 实际实体数」警告。"""
         txt = f"G{self.doc.group_no(i) + 1} {o.group_label}"
@@ -1064,36 +1359,72 @@ class LevelMapCanvas(QWidget):
                 warn = True
         return txt, warn
 
+    def _marker_text(self, o, i):
+        """标签上画的文字（绘制与命中判定共用，保证宽度一致）。"""
+        if o.cmd == "group":
+            txt = self._group_mark(o, i)[0]
+        else:
+            txt = o.title if len(o.title) < 14 else o.cmd
+        # 4.10 拖动中把当前 at 数字直接标在标签上，跟着拖动实时更新
+        if self._drag and self._drag[0] == "marker" \
+                and self._drag[1] == i and o.at is not None:
+            txt = f"{txt} @at {int(round(o.at))}"
+        return txt
+
     def _draw_marker(self, p, o, i):
         selg = (o.cmd == "group" and i == self._gs())
         col = {"group": QColor(180, 160, 255), "wait": QColor(255, 160, 90),
                "light": QColor(255, 240, 140)}.get(o.cmd,
                                                    QColor(150, 160, 175))
-        txt, gw = self._group_mark(o, i) if o.cmd == "group" else (
-            (o.title if len(o.title) < 14 else o.cmd), False)
+        if selg:
+            # 当前只看这一个组：轴上那一格要一眼就看见——亮金底 + 白粗边
+            col = SEL_GROUP_COLOR
+        gw = self._group_mark(o, i)[1] if o.cmd == "group" else False
+        txt = self._marker_text(o, i)
         _sd, vert = self.doc.scroll_dir()
-        if vert and self.layout == "col":
-            # 纵向卷轴的按组排列：标记条挪到**左侧边栏**，按文件顺序排
+        # 4.16-137 纵向卷轴的按组排列不再用「左侧边栏按文件顺序紧凑排」：
+        # 那样所有组挤在列表顶部、完全对不上标尺里的 at。现在和 pos 模式
+        # 一样，标记按 sy(at) 贴横线；实体列表行也按 at 落在同一高度。
+        # _side_markers() / _side_geom() 保留但不再参与绘制与命中。
+        if o.at is None:
+            return
+        if vert:
+            # 纵向卷轴的**实际位置**：at 画成一条**横线**（卷到这里才生成），
+            # 标记条贴左边、纵向跟着 at 走（同横向关卡的竖线对称）
+            sy = self.sy(o.at)
+            if not (-60 <= sy <= self.height() + 60):
+                return
+            idxs = self._mk_rows.get(int(round(o.at)), [])
             try:
-                k = self._side_markers().index(i)
+                row = idxs.index(i)
             except ValueError:
-                return
-            box = self._side_geom(k)
-            if box.bottom() < 0 or box.top() > self.height():
-                return
+                row = 0
+            dy = 7 if o.cmd == "wait" else 0
+            if row == 0:
+                p.setPen(QPen(col, 4 if selg else 2))
+                p.drawLine(4, int(sy) + dy, self.width() - 8, int(sy) + dy)
+            fm = p.fontMetrics()
+            w = min(170, fm.width(txt) + 10)
+            box = QRectF(4, sy + dy - 8 + row * 17, w, 16)
             p.setPen(Qt.NoPen)
-            p.setBrush(QColor(col.red(), col.green(), col.blue(),
-                              210 if selg else 110))
+            p.setBrush(col)
             p.drawRect(box)
-            p.setPen(QPen(WARN_COLOR if gw else col, 2 if selg else 1))
+            p.setPen(QPen(SEL_GROUP_EDGE if selg else
+                          (WARN_COLOR if gw else col.darker(110)),
+                          3 if selg else (2 if gw else 1)))
             p.setBrush(Qt.NoBrush)
             p.drawRect(box)
-            p.setPen(QColor(20, 22, 28) if selg else
-                     (WARN_COLOR if gw else col))
-            p.drawText(box.adjusted(3, 0, -3, 0),
+            if selg:
+                p.setPen(QPen(SEL_GROUP_EDGE, 2))
+                p.drawRect(box.adjusted(-2, -2, 2, 2))
+            fnt = p.font()
+            fnt.setBold(True)
+            p.setFont(fnt)
+            p.setPen(WARN_COLOR if gw else QColor(15, 17, 22))
+            p.drawText(box.adjusted(2, 0, -2, 0),
                        Qt.AlignLeft | Qt.AlignVCenter, txt)
-            return
-        if o.at is None:
+            fnt.setBold(False)
+            p.setFont(fnt)
             return
         sx = self.sx(o.at)
         if not (-60 <= sx <= self.width() + 60):
@@ -1110,42 +1441,59 @@ class LevelMapCanvas(QWidget):
         dx = 7 if o.cmd == "wait" else 0
         # 竖线：从最上面那个标记一直画到底边
         if row == 0:
-            p.setPen(QPen(col, 3 if selg else 2))
-            p.drawLine(int(sx), int(y) - 6, int(sx), self.height() - 8)
+            p.setPen(QPen(col, 4 if selg else 2))
+            p.drawLine(int(sx), int(y) - 6, int(sx),
+                       self.height() - RULER_H - 2)
         fm = p.fontMetrics()
         w = min(170, fm.width(txt) + 10)
         box = QRectF(sx + dx - 3, y - 8, w, 16)
         p.setPen(Qt.NoPen)
-        p.setBrush(QColor(col.red(), col.green(), col.blue(),
-                          200 if selg else 120))
+        # 底色不透明 + 深色加粗字：背景再花也看得清
+        p.setBrush(col)
         p.drawRect(box)
-        p.setPen(QPen(WARN_COLOR if gw else col, 2 if (selg or gw) else 1))
+        p.setPen(QPen(SEL_GROUP_EDGE if selg else
+                      (WARN_COLOR if gw else col.darker(110)),
+                      3 if selg else (2 if gw else 1)))
         p.setBrush(Qt.NoBrush)
         p.drawRect(box)
-        p.setPen(QColor(20, 22, 28) if selg else (WARN_COLOR if gw else col))
+        if selg:                     # 亮色外框：选中哪个组一眼就看到
+            p.setPen(QPen(SEL_GROUP_EDGE, 2))
+            p.drawRect(box.adjusted(-2, -2, 2, 2))
+        fnt = p.font()
+        fnt.setBold(True)
+        p.setFont(fnt)
+        p.setPen(WARN_COLOR if gw else QColor(15, 17, 22))
         p.drawText(box.adjusted(2, 0, -2, 0), Qt.AlignLeft | Qt.AlignVCenter,
                    txt)
+        fnt.setBold(False)
+        p.setFont(fnt)
 
     def _hud_lines(self, zmin, zmax):
         """左上角显示的行（只留关键信息 + 必要的警告）。"""
         d = self.doc
-        L = d.length(self.panel.root_dirs)
-        way = "实际位置" if self.layout == "pos" else "按组排列"
         sd, vert = d.scroll_dir()
-        lines = [f"{os.path.basename(d.path or '')}　长度 {int(L)}　"
+        # 纵向卷轴“长度”说的是沿深度延伸的总长（at 堆出来的），
+        # 不是 panel 图宽累加
+        L = d.travel_length(self.vh()) if vert \
+            else d.length(self.panel.root_dirs)
+        way = "实际位置" if self.layout == "pos" else "按组排列"
+        lines = [f"{os.path.basename(d.path or '')}　"
+                 f"{'深度' if vert else '长度'} {int(L)}　"
                  f"z {int(zmin)}~{int(zmax)}　缩放 {self.zoom:.2f}×　"
                  f"{'全景' if self.mode == 'map' else '屏幕预览'}　"
                  f"显示：{way}　卷轴：{d.scroll_arrow()} {sd}"
                  f"（{'纵向' if vert else '横向'}）"]
         bad = d.out_of_band()
-        if bad and self.layout != "col":    # 按组排列只是排版，不关心 z 越界
+        # #145 竖向卷轴里 zmin~zmax 是随上下滚动的「这一屏」可走范围，
+        # 拿它判某个实体是否越界没有意义；按组排列同理只是排版。
+        if bad and self.layout != "col" and not vert:
             lines.append(f"⚠ {len(bad)} 个生成点的 z 在 "
                          f"{int(zmin)}~{int(zmax)} 之外（游戏里会浮空/贴顶）")
         gs = self._gs()
         if gs is not None:
-            lines.append(f"只看 G{d.group_no(gs) + 1} "
-                         f"{d.objects[gs].group_label}　"
-                         f"（按右侧「显示全部」恢复）")
+            lab = ("无组（开头没归组的实体）" if gs == NOGROUP
+                   else f"G{d.group_no(gs) + 1} {d.objects[gs].group_label}")
+            lines.append(f"只看 {lab}　（按画布下方「显示全部」恢复）")
         return lines
 
     def _draw_hud(self, p, zmin, zmax):
@@ -1186,11 +1534,23 @@ class LevelMapCanvas(QWidget):
         if d is None:
             return None
         _sd, vert = d.scroll_dir()
-        if vert and self.layout == "col":
-            for k, i in enumerate(self._side_markers()):
-                if self._side_geom(k).contains(QPointF(pos)):
-                    return i
+        # 4.16-137 纵向卷轴（pos / col 一律）按 at 贴横线命中，
+        # 不再有「侧边栏按文件顺序紧凑排」那套分支。
+        if vert:
+            # 纵向卷轴：标记条贴在左边，纵向对着 at
+            for at, idxs in (self._mk_rows or {}).items():
+                for row, i in enumerate(idxs):
+                    o = d.objects[i]
+                    dy = 7 if o.cmd == "wait" else 0
+                    top = self._vmarker_geom(at, row) + dy - 8
+                    if 0 <= pos.y() - top <= 16 and 0 <= pos.x() - 4 <= 170:
+                        return i
             return None
+        # 4.10 用标签**绘制时的真实宽度**判定命中，别用固定 170：
+        # 缩小时相邻标签的 x 间距可能不到 170，固定宽度会把点击误判到
+        # 左边那个标签上。重叠时取 x 起点最靠右的那个（＝后画、盖在上面的）。
+        best, best_x = None, -1e18
+        fm = QFontMetrics(self.font())
         for at, idxs in (self._mk_rows or {}).items():
             sx = self.sx(at)
             n = len(idxs)
@@ -1198,10 +1558,13 @@ class LevelMapCanvas(QWidget):
                 o = d.objects[i]
                 dx = 7 if o.cmd == "wait" else 0
                 y = self._marker_geom(at, row, n)
-                if 0 <= pos.y() - (y - 8) <= 16 \
-                        and -4 <= pos.x() - (sx + dx) <= 170:
-                    return i
-        return None
+                if not (0 <= pos.y() - (y - 8) <= 16):
+                    continue
+                x0 = sx + dx - 3
+                w = min(170, fm.width(self._marker_text(o, i)) + 10)
+                if x0 - 1 <= pos.x() <= x0 + w + 2 and x0 > best_x:
+                    best_x, best = x0, i
+        return best
 
     def zline_at(self, pos, tol=5):
         """鼠标是不是落在 zmin / zmax 虚线上（可拖动改 z 范围）。"""
@@ -1210,20 +1573,35 @@ class LevelMapCanvas(QWidget):
             return None
         zmin, zmax, _ = d.z_range()
         for z, which in ((zmax, "max"), (zmin, "min")):
-            if abs(pos.y() - self.sy(z)) <= tol:
+            if abs(pos.y() - self.sy_ground(z)) <= tol:
                 return which
         return None
 
     def vb_range(self):
-        """画面框允许的滑动范围（关卡坐标），x 和 z 都能自由挪：
-        ((x下限, x上限), (z下限, z上限))。"""
+        """画面框允许的滑动范围（关卡坐标）：((x下限, x上限), (z下限, z上限))。
+
+        横向卷轴：沿 x 展开（关卡长度），z 只在一份背景高度内微调。
+        纵向卷轴（#152）：关卡沿**深度 z** 延伸；画面框左右移动范围
+        由「一份背景宽度」决定（和横版的「一份背景高度」对称），
+        不是随便给一屏宽 —— 那样框加背景会覆盖两份宽度。
+        """
         d = self.doc
         vw, vh = self.vw(), self.vh()
+        _sd, vert = d.scroll_dir()
+        if vert:
+            L = d.travel_length(vh)
+            bgw, _bgh = self.bg_size()
+            return ((0.0, max(0.0, bgw - vw)),
+                    (0.0, max(0.0, L - vh)))
         L = max(vw, d.length(self.panel.root_dirs))
         zmin, zmax, bgh = d.z_range()
         hi = max(float(zmax), float(bgh), vh)
-        return ((0.0, max(0.0, L - vw)),
-                (0.0, max(0.0, hi - vh)))
+        # #155：横版画面框往下不能越过 zmax 线。框底一旦越过 zmax，
+        # zmax 线就落到画面框内部了 —— 这时不该再往下走（游戏里可走
+        # 带的下边界不能滚出画面）。等价于约束 z + vh <= zmax，
+        # 即在原来的「一份背景高度」范围上再取一个更小的上限。
+        zhi = min(max(0.0, hi - vh), max(0.0, float(zmax) - vh))
+        return ((0.0, max(0.0, L - vw)), (0.0, zhi))
 
     def vb_value(self):
         """画面框当前位置 (x, z)（没拖过就停在关卡起点）。"""
@@ -1248,6 +1626,10 @@ class LevelMapCanvas(QWidget):
             return "in"
         return None
 
+    def keyPressEvent(self, e):
+        """画布拿到焦点时，快捷键仍交给关卡面板统一处理。"""
+        self.panel.keyPressEvent(e)
+
     def mousePressEvent(self, e):
         self.setFocus()
         if e.button() == Qt.MidButton:
@@ -1255,10 +1637,27 @@ class LevelMapCanvas(QWidget):
             return
         if e.button() != Qt.LeftButton:
             return
-        # 先试试是不是点在 group / wait 标记条上
+        # 先试试是不是点在 group / wait 等标记条上
         g = self.group_bar_at(e.pos())
         if g is not None:
-            self.panel.select_group(g)
+            d = self.doc
+            o = d.objects[g]
+            _sd, vert = d.scroll_dir()
+            if o.cmd == "group":
+                self.panel.select_group(g)
+            else:
+                # 4.10 wait / light / shadowopacity 等基于 at 的标签也能被选中
+                self.panel.select_marker(g)
+            # 4.10 所有标签都能沿卷轴方向拖动，改的就是 at（带吸附）。
+            # 4.16-137 纵向卷轴按组排列也改成按 at 贴线，同样可以拖动。
+            if o.at is not None:
+                others = [x.at for k, x in enumerate(d.objects)
+                          if k != g and x.cmd != "spawn"
+                          and x.at is not None]
+                self.panel._snapshot()
+                self._drag = ("marker", g, e.pos(), float(o.at),
+                              others, vert)
+                self.setCursor(Qt.ClosedHandCursor)
             return
         # 选中墙的把手：拖角改形状 / 拖底边中点整体移动
         h = self.wall_handle_at(e.pos())
@@ -1268,7 +1667,7 @@ class LevelMapCanvas(QWidget):
             if args:
                 self.panel._snapshot()
                 self._drag = ("wall_h", idx, hid,
-                              self.to_level(e.pos()), args)
+                              self.to_level_ground(e.pos()), args)
                 return
         i = self.marker_at(e.pos())
         if i is not None:
@@ -1278,7 +1677,8 @@ class LevelMapCanvas(QWidget):
             o = self.doc.objects[i]
             if self.layout == "col":
                 # 按组排列：顺着排布方向拖 = 改同组里的生成顺序（松手才落盘）
-                self._drag = ("order", i, e.pos())
+                self._drag = ("order", i, e.pos(), e.pos())
+                self.setCursor(Qt.ClosedHandCursor)
                 self.update()
                 return
             c = o.coords or (0.0, 0.0, 0.0)
@@ -1297,12 +1697,12 @@ class LevelMapCanvas(QWidget):
             if args:
                 self.panel._snapshot()
                 self._drag = ("wall_move", w,
-                              self.to_level(e.pos()), args)
+                              self.to_level_ground(e.pos()), args)
             self.update()
             return
         # 画墙模式：空白处拖出一个矩形
         if self.wall_draw:
-            st = self.to_level(e.pos())
+            st = self.to_level_ground(e.pos())
             self._drag = ("wall_new", st, st)
             self.wall_preview = (st[0], st[1], st[0], st[1])
             self.update()
@@ -1313,18 +1713,28 @@ class LevelMapCanvas(QWidget):
             self.panel._snapshot()      # z 写的是 levels.txt，快照一起带上它
             self._drag = ("zline", zl)
             return
-        # 画面框：框边（或框内空白处）拖动 —— 框相对背景固定，只有拖才动
+        # 画面框：框边（或框内空白处）拖动。
+        # 默认＝框钉在屏幕上不动、世界反向卷（＝移动摄像机）；按住 Alt 才是
+        # 旧模式「框动、panel 钉死」。多记一份屏幕坐标 / 滚动，供默认模式换算。
         if self.vbox_at(e.pos()):
-            self._drag = ("vbox", self.to_level(e.pos()), self.vb_value())
+            self._drag = ("vbox", self.to_level(e.pos()), self.vb_value(),
+                          e.pos(), self.scroll_x, self.scroll_z)
             self.setCursor(Qt.ClosedHandCursor)
             return
         # 空白处：只平移视图，**不清掉 group 过滤**（要恢复请按“显示全部”）
         if self.wall_sel is not None:
             self.panel.select_wall(None)
-        # 按组排列时纵向拖的是“行滚动”（背景 / panel 不动），否则是 z
+        # 4.9 按组排列时，拖「场景画面」区域（实体列表上方）也要能上下
+        # 移动画面本身：按落点决定纵向拖的是 z 还是行滚动。
+        # 4.16-137 纵向卷轴的按组排列改成按 at 落在标尺位置、随 scroll_z
+        # 走，所以纵向拖动一律改 scroll_z，不再用 row_scroll。
+        _sd, vert = (self.doc.scroll_dir()
+                     if self.doc is not None else ("right", False))
+        in_scene = (vert or self.layout != "col"
+                    or e.pos().y() < self._col_top())
         self._drag = ("pan", e.pos(), self.scroll_x,
-                      self.row_scroll if self.layout == "col"
-                      else self.scroll_z)
+                      self.scroll_z if in_scene else self.row_scroll,
+                      in_scene)
 
     def mouseMoveEvent(self, e):
         if not self._drag:
@@ -1342,52 +1752,103 @@ class LevelMapCanvas(QWidget):
             else:
                 self.unsetCursor()
             return
+        if self._drag[0] == "marker":
+            # 4.10 拖标签改 at：靠近已有标签自动吸过去；同 at 还压着别的
+            # 标签时，拖不够远就先钉在原地；按住 Alt 完全无视吸附。
+            _, i, start, orig, others, vert = self._drag
+            delta_px = float((e.pos().y() - start.y()) if vert
+                             else (e.pos().x() - start.x()))
+            alt = bool(e.modifiers()
+                       & (Qt.AltModifier | Qt.MetaModifier))
+            z = max(0.02, self.zoom)
+            target = orig + delta_px / z
+            if not alt:
+                peers = [a for a in others if abs(a - orig) < 0.5]
+                if peers and abs(delta_px) < DETACH_PX:
+                    target = orig
+                else:
+                    best, bd = None, SNAP_PX / z
+                    for a in others:
+                        dd = abs(a - target)
+                        if dd < bd:
+                            bd, best = dd, a
+                    if best is not None:
+                        target = best
+            ni = self.panel.set_marker_at(i, target)
+            if ni != i:
+                self._drag = ("marker", ni, start, orig, others, vert)
+            return
         if self._drag[0] == "pan":
-            _, st, sx, sz = self._drag
+            _, st, sx, sz, in_scene = self._drag
+            # #145 竖向卷轴同样允许水平拖动：panel / background / 墙 /
+            # z 范围都走 sx()，会一起跟着走，没有理由把横向锁死
+            # （横向卷轴允许上下拖，竖向没道理不允许左右拖）。
             self.scroll_x = sx - (e.pos().x() - st.x()) / self.zoom
-            if self.layout == "col":
-                # 按组排列：纵向只滚动“行”，背景 / panel / 地形钉住不动
+            if in_scene:
+                self.scroll_z = sz - (e.pos().y() - st.y()) / self.zoom
+            else:
+                # 按组排列的列表区：纵向只滚动“行”，背景 / panel 不动
                 self.row_scroll = max(0.0, sz - (e.pos().y() - st.y()))
                 self._clamp_row_scroll()
-            else:
-                self.scroll_z = sz - (e.pos().y() - st.y()) / self.zoom
             self.panel.sync_scroll()
             self.update()
             return
         if self._drag[0] == "zline":
-            self.panel.drag_zline(self._drag[1], self.to_level(e.pos())[1])
+            # #152：z 线在竖版是钉屏幕的地面层，反算也走地面层坐标系
+            self.panel.drag_zline(self._drag[1],
+                                  self.to_level_ground(e.pos())[1])
             return
         if self._drag[0] == "vbox":
-            _, start, orig = self._drag
-            cur = self.to_level(e.pos())
-            # 自由拖动：x / z 两个方向都能挪（各 clamp 在允许范围内）
-            dvx = cur[0] - start[0]
-            dvz = cur[1] - start[1]
+            _tag, start, orig, pscreen, sx0, sz0 = self._drag
             (xlo, xhi), (zlo, zhi) = self.vb_range()
-            self.vb_pos = (min(xhi, max(xlo, orig[0] + dvx)),
-                           min(zhi, max(zlo, orig[1] + dvz)))
+            if e.modifiers() & (Qt.AltModifier | Qt.MetaModifier):
+                # Alt = 旧模式：框在关卡空间里动，panel 钉死。
+                # #145 竖向卷轴也放开 x，两个轴都能挪。
+                cur = self.to_level(e.pos())
+                dvx = cur[0] - start[0]
+                dvz = cur[1] - start[1]
+                self.vb_pos = (min(xhi, max(xlo, orig[0] + dvx)),
+                               min(zhi, max(zlo, orig[1] + dvz)))
+            else:
+                # 默认：框钉在屏幕上不动，世界反向卷（＝移动摄像机看世界）。
+                # 用**屏幕位移**换算成关卡位移来推摄像机，再让 scroll 同步挪
+                # 同样的量 —— 框屏幕位 (vb_pos - scroll)*zoom 就保持不变。
+                # #146 滚动方向取鼠标拖动方向的**反向**：鼠标向左拖
+                # （位移为负）→ ddx 为正 → scroll_x 增大 → 画面向右滚。
+                # #145 竖向卷轴不再忽略水平位移，两轴一视同仁。
+                ddx = -(e.pos().x() - pscreen.x()) / self.zoom
+                ddz = -(e.pos().y() - pscreen.y()) / self.zoom
+                nx = min(xhi, max(xlo, orig[0] + ddx))
+                nz = min(zhi, max(zlo, orig[1] + ddz))
+                self.vb_pos = (nx, nz)
+                self.scroll_x = sx0 + (nx - orig[0])
+                self.scroll_z = sz0 + (nz - orig[1])
+                self.panel.sync_scroll()
             self.update()
             return
         if self._drag[0] == "wall_new":
             _, st, _ = self._drag
-            cur = self.to_level(e.pos())
+            cur = self.to_level_ground(e.pos())
             self._drag = ("wall_new", st, cur)
             self.wall_preview = (st[0], st[1], cur[0], cur[1])
             self.update()
             return
         if self._drag[0] == "order":
-            # 改生成顺序：拖动中先不动文件，松手时才落盘（免得每像素写一次）
+            # 改生成顺序：拖动中先不动文件，只画“原位阴影 + 目标落点”
+            _, i, pstart, *_ = self._drag
+            self._drag = ("order", i, pstart, e.pos())
             self.update()
             return
         if self._drag[0] == "wall_h":
             _, idx, hid, start, orig = self._drag
-            self.panel.drag_wall_handle(idx, hid, self.to_level(e.pos()),
+            self.panel.drag_wall_handle(idx, hid,
+                                        self.to_level_ground(e.pos()),
                                         start, orig)
             self.update()
             return
         if self._drag[0] == "wall_move":
             _, idx, start, orig = self._drag
-            cur = self.to_level(e.pos())
+            cur = self.to_level_ground(e.pos())
             self.panel.move_wall(idx, orig,
                                  cur[0] - start[0], cur[1] - start[1])
             self.update()
@@ -1406,14 +1867,22 @@ class LevelMapCanvas(QWidget):
         self.update()
 
     def mouseReleaseEvent(self, e):
+        if self._drag and self._drag[0] == "marker":
+            self._drag = None
+            self.unsetCursor()
+            self.panel.status_tip(
+                "已改 at（靠近已有标签会吸附重合；按住 Alt 拖动可无视吸附）")
+            self.update()
+            return
         if self._drag and self._drag[0] == "order":
-            _, i, pstart = self._drag
+            _, i, pstart, *_ = self._drag
             _sd, vert = self.doc.scroll_dir()
             # 横向卷轴看纵向拖动，纵向卷轴看横向拖动；拖过一格 ≈ 挪一位
             dd = (e.pos().x() - pstart.x()) if vert \
                 else (e.pos().y() - pstart.y())
             steps = int(round(dd / float(COL_ROW_H)))
             self._drag = None
+            self.unsetCursor()
             if steps:
                 self.panel.reorder_object(i, steps)
             self.update()
@@ -1430,7 +1899,11 @@ class LevelMapCanvas(QWidget):
                 self.panel.add_wall(r)
             self.update()
             return
+        drag = self._drag
         self._drag = None
+        if drag and drag[0] in ("wall_h", "wall_move"):
+            # 拖完墙：把改动倒回右上角的关卡文本，并跳到这道墙那一行
+            self.panel.wall_text_sync(drag[1])
         self.update()
 
     def mouseDoubleClickEvent(self, e):
@@ -1483,7 +1956,10 @@ class LevelMapCanvas(QWidget):
     def wheelEvent(self, e):
         d = e.angleDelta().y()
         hx = e.angleDelta().x()
-        # 左右滚轮（倾斜滚轮）：直接左右滚画面，不用再按住 Shift
+        _sd, vert = (self.doc.scroll_dir()
+                     if self.doc is not None else ("right", False))
+        # 左右滚轮（倾斜滚轮）：横向、纵向卷轴都允许水平滚动画面
+        # （#145：竖向卷轴不再锁死横向）。
         if hx:
             self.scroll_x += 40 * hx / 120.0 / max(0.05, self.zoom)
             self.panel.sync_scroll()
@@ -1497,16 +1973,82 @@ class LevelMapCanvas(QWidget):
             self.zoom = min(4.0, max(0.02,
                                      self.zoom * (1.2 if d > 0 else 0.83)))
         elif mods & Qt.ShiftModifier:
-            self.scroll_x += (-160 if d > 0 else 160) / max(0.05, self.zoom)
+            if vert:
+                self.scroll_z += (-40 if d > 0 else 40) / self.zoom
+            else:
+                self.scroll_x += (-160 if d > 0 else 160) \
+                    / max(0.05, self.zoom)
             self.panel.sync_scroll()
-        elif self.layout == "col":
-            # 按组排列：纵向滚轮动的是“行”，背景 / panel 钉住不动
+        elif self.layout == "col" and not vert:
+            # 横向卷轴按组排列：纵向滚轮动的是“行”，背景 / panel 钉住不动
             self.row_scroll = max(0.0, self.row_scroll
                                   + (-40 if d > 0 else 40))
             self._clamp_row_scroll()
         else:
+            # 纵向卷轴（含按组排列）的列表按 at 排在 scroll_z 上，直接滚 z
             self.scroll_z += (-40 if d > 0 else 40) / self.zoom
         self.update()
+
+
+class SetSettingsDialog(QDialog):
+    """set 基本设置的键值列表：可增删改，确定后由调用方写回 levels.txt。"""
+
+    def __init__(self, parent, set_name, settings):
+        super().__init__(parent)
+        self.setWindowTitle(f"修改设置 — set {set_name}")
+        self.resize(460, 360)
+        v = QVBoxLayout(self)
+        self.tbl = QTableWidget(0, 2)
+        self.tbl.setHorizontalHeaderLabels(["键", "值"])
+        self.tbl.horizontalHeader().setSectionResizeMode(
+            1, QHeaderView.Stretch)
+        self.tbl.setEditTriggers(QAbstractItemView.DoubleClicked |
+                                 QAbstractItemView.EditKeyPressed |
+                                 QAbstractItemView.SelectedClicked)
+        v.addWidget(self.tbl, 1)
+        for cmd, (_li, args) in sorted(settings.items(),
+                                       key=lambda kv: bl.ci_key(kv[0])):
+            r = self.tbl.rowCount()
+            self.tbl.insertRow(r)
+            self.tbl.setItem(r, 0, QTableWidgetItem(cmd))
+            self.tbl.setItem(r, 1, QTableWidgetItem(" ".join(args)))
+        h = QHBoxLayout()
+        b_add = QPushButton("添加一行")
+        b_del = QPushButton("删除选中行")
+        b_add.clicked.connect(self._add_row)
+        b_del.clicked.connect(self._del_row)
+        h.addWidget(b_add)
+        h.addWidget(b_del)
+        h.addStretch(1)
+        v.addLayout(h)
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        v.addWidget(bb)
+
+    def _add_row(self):
+        r = self.tbl.rowCount()
+        self.tbl.insertRow(r)
+        self.tbl.setItem(r, 0, QTableWidgetItem(""))
+        self.tbl.setItem(r, 1, QTableWidgetItem(""))
+        self.tbl.editItem(self.tbl.item(r, 0))
+
+    def _del_row(self):
+        r = self.tbl.currentRow()
+        if r >= 0:
+            self.tbl.removeRow(r)
+
+    def result_settings(self):
+        """{键(小写): [值...]}，空键的行丢掉。"""
+        out = {}
+        for r in range(self.tbl.rowCount()):
+            a = self.tbl.item(r, 0)
+            b = self.tbl.item(r, 1)
+            k = (a.text() if a else "").strip()
+            if not k:
+                continue
+            out[k.lower()] = (b.text() if b else "").split()
+        return out
 
 
 # ============================================================ 面板
@@ -1818,21 +2360,36 @@ class LevelPanel(QWidget):
         lv = QVBoxLayout(left)
         lv.setContentsMargins(2, 2, 2, 2)
         row = QHBoxLayout()
-        self.btn_load = QPushButton("载入 levels.txt")
-        self.btn_load.clicked.connect(self.load_levels)
-        self.btn_newset = QPushButton("新建 set")
-        self.btn_newset.setToolTip(
-            "在 levels.txt 末尾新建一个 set 段（名字随手起，\n"
-            "基本设置在树里的 set 节点上右键添加）")
-        self.btn_newset.clicked.connect(self.new_set)
-        self.btn_newlvl = QPushButton("新建 level")
-        self.btn_newlvl.setToolTip(
-            "给当前选中的 set 加一条 file：\n"
-            "在 levels 文件夹里选一个 txt，或输入新名字建一个空关卡")
-        self.btn_newlvl.clicked.connect(self.new_level)
-        row.addWidget(self.btn_load)
-        row.addWidget(self.btn_newset)
-        row.addWidget(self.btn_newlvl)
+        # 4.1 不再允许中途随便打开别的 levels.txt：只能重载当前 data 目录下那份
+        self.btn_load = make_btn("刷新列表", "", self.load_levels)
+        self.btn_load.setToolTip(
+            "重载当前 data 目录下的 levels.txt（刷新），\n"
+            "不再弹出选文件对话框、也不会切到别的 data 目录")
+        # 4.4 新建 set / 删除 set / 新建 level / 保存列表 → 纯图标按钮
+        self.btn_newset = make_btn(
+            "icons8-add-list.png",
+            "新建 set：在 levels.txt 末尾新建一个 set 段\n"
+            "（设置在树里的 set 节点上右键「修改设置」）",
+            self.new_set)
+        self.btn_delset = make_btn(
+            "icons8-delete-list.png",
+            "删除当前选中的 set（连同它下面的所有关卡记录）\n"
+            "和 set 节点右键里的「删除 set」是同一个功能",
+            self.del_set_current)
+        self.btn_newlvl = make_btn(
+            "icons8-add.png",
+            "新建 level：给当前选中的 set 加一条 file：\n"
+            "在 levels 文件夹里选一个 txt，或输入新名字建一个空关卡",
+            self.new_level)
+        self.btn_save_lv = make_btn(
+            "icons8-save-48.png",
+            "保存列表：把左侧关卡顺序表（levels.txt）的改动写回磁盘\n"
+            "—— 加减关卡、改顺序、拖 z 线改的 zmin/zmax 都存在这里",
+            self.save_levels_txt)
+        for w in (self.btn_load, self.btn_newset, self.btn_delset,
+                  self.btn_newlvl, self.btn_save_lv):
+            row.addWidget(w)
+        row.addStretch(1)
         lv.addLayout(row)
         self.tree_levels = QTreeWidget()
         self.tree_levels.setColumnCount(1)
@@ -1840,45 +2397,77 @@ class LevelPanel(QWidget):
         self.tree_levels.setToolTip(
             "set 是一段关卡的集合：\n"
             "· 点 set 下面的关卡条目打开它\n"
-            "· set 节点右键：修改 / 删除 / 添加基本设置（lives、credits…），\n"
-            "  或插入 branch / scene / next / end 子段\n"
+            "· 双击：关卡＝编辑 branch / z；scene 子段＝改路径\n"
+            "· set 节点右键：删除 set / 修改设置\n"
+            "· 结构子段（next / end / scene）右键：删除该字段\n"
             "· 关卡条目右键：删除该条记录")
         self.tree_levels.setContextMenuPolicy(Qt.CustomContextMenu)
         self.tree_levels.customContextMenuRequested.connect(
             self._on_levels_ctx)
         self.tree_levels.currentItemChanged.connect(self.on_level_picked)
+        self.tree_levels.itemDoubleClicked.connect(self._on_levels_dbl)
         lv.addWidget(self.tree_levels, 1)
-        gb = QGroupBox("关卡属性（双击改值）")
+
+        # z 范围（写回 levels.txt）：放在关卡列表与关卡属性中间，
+        # 改的是左侧关卡表的 set 属性，不离它太远
+        gb4 = QGroupBox("z 范围")
+        g4 = QHBoxLayout(gb4)
+        # 这里**不用** _spin（那个连着 apply_props 是给生成对象用的）；
+        # 改动先只刷新画布做即时预览，按「应用 z」才写回 levels.txt
+        self.sp_zmin = QSpinBox()
+        self.sp_zmax = QSpinBox()
+        self.sp_bgh = QSpinBox()
+        for zsp in (self.sp_zmin, self.sp_zmax, self.sp_bgh):
+            zsp.setRange(0, 999)
+            zsp.valueChanged.connect(self._z_live)
+        self.btn_z = QPushButton("应用")
+        self.btn_z.clicked.connect(self.apply_z)
+        g4.addWidget(QLabel("min"))
+        g4.addWidget(self.sp_zmin)
+        g4.addWidget(QLabel("max"))
+        g4.addWidget(self.sp_zmax)
+        g4.addWidget(QLabel("BG"))
+        g4.addWidget(self.sp_bgh)
+        g4.addWidget(self.btn_z)
+        lv.addWidget(gb4)
+        gb = QGroupBox("关卡Header")
         gl = QVBoxLayout(gb)
         self.tree_props = QTreeWidget()
         self.tree_props.setHeaderLabels(["命令", "值"])
         self.tree_props.setRootIsDecorated(False)
         self.tree_props.itemDoubleClicked.connect(self.edit_prop)
+        # 4.8 就地编辑的结果由 itemChanged 落回关卡文本（不再弹输入框）
+        self.tree_props.itemChanged.connect(self._on_prop_edited)
+        # 选中某个 header 条目 → 右边源码框跳到那一行并淡黄闪一下
+        self.tree_props.currentItemChanged.connect(self._on_prop_picked)
+        # 4.8 属性表矮一些，把高度让给关卡源码框
+        self.tree_props.setFixedHeight(150)
+        gb.setMaximumHeight(200)
         gl.addWidget(self.tree_props)
-        lv.addWidget(gb, 1)
+        lv.addWidget(gb)
+        # 4.16-135 左侧（levels 列表 + z范围 + 关卡 Header 列表）铺满整栏：
+        # 末尾不再留一段 stretch，剩余高度全给 tree_levels（stretch=1）。
+        # 属性表仍保持 4.8 的矮高度，把源码框让高。
 
         # ---- 中：画布 ----
         mid = QWidget()
         mv = QVBoxLayout(mid)
         mv.setContentsMargins(2, 2, 2, 2)
         bar = QHBoxLayout()
-        self.btn_map = QPushButton("全景")
-        self.btn_map.setCheckable(True)
-        self.btn_map.setChecked(True)
-        self.btn_map.clicked.connect(lambda: self.set_mode("map"))
-        self.btn_scr = QPushButton("屏幕预览")
-        self.btn_scr.setCheckable(True)
-        self.btn_scr.clicked.connect(lambda: self.set_mode("screen"))
-        self.btn_fit = QPushButton("适应窗口")
-        self.btn_fit.clicked.connect(self.canvas_fit)
-        self.sp_scroll = QSpinBox()
-        self.sp_scroll.setRange(0, 999999)
-        self.sp_scroll.setSuffix(" 滚动位置")
-        self.sp_scroll.valueChanged.connect(self.on_scroll_spin)
-        self.btn_zin = QPushButton("＋")
-        self.btn_zin.clicked.connect(lambda: self.zoom_by(1.25))
-        self.btn_zout = QPushButton("－")
-        self.btn_zout.clicked.connect(lambda: self.zoom_by(0.8))
+        # 4.5 「适应屏幕」取消图标、改名「恢复显示」。
+        # 画面框模式下点它不是简单的 fit，而是把画面框框选的范围尽可能
+        # 放大且完整显示，并把框摆到画面正中心。
+        self.btn_fit = QPushButton("恢复显示")
+        self.btn_fit.setToolTip(
+            "普通模式：把整条关卡缩到刚好铺满画布。\n"
+            "画面框模式：把画面框范围尽可能放大并完整显示，且框居中")
+        self.btn_fit.clicked.connect(self.restore_view)
+        # 4.5 「滚动位置」gauge 已删除（画布平移照旧，状态由画布自己记）
+        # 缩放：无边框纯图标按钮（图标字符串写在这，想换直接改这里）
+        self.btn_zin = make_btn("icons8-zoomin.png", "放大",
+                                lambda: self.zoom_by(1.25))
+        self.btn_zout = make_btn("icons8-zoomout.png", "缩小",
+                                 lambda: self.zoom_by(0.8))
         # 两种显示方式：实际生成位置 / 按组从上到下排成一列（也可 Ctrl+R）
         self.btn_layout = QPushButton("实际位置")
         self.btn_layout.setCheckable(True)
@@ -1889,108 +2478,145 @@ class LevelPanel(QWidget):
             "按组排列 —— 编号 / 名字为主，帧图裁剪缩小后辅助显示；\n"
             "　横向卷轴关卡一个组一列，纵向卷轴关卡一个组一行")
         self.btn_layout.clicked.connect(self.toggle_layout)
-        self.ck_terrain = QCheckBox("地形")
+        self.ck_terrain = QCheckBox("显示墙")
         self.ck_terrain.setChecked(True)
-        # 墙的 alt（高度）带：画在墙上边上方，一眼看出这墙有多高
-        self.ck_wallalt = QCheckBox("墙高")
-        self.ck_wallalt.setChecked(True)
-        self.ck_wallalt.setToolTip(
-            "显示墙的高度（alt）：\n"
-            "墙上边上方那条淡蓝色带就是它的高度范围，\n"
-            "游戏里跳跃高度低于它的角色撞不过去")
+        self.ck_terrain.setToolTip(
+            "显示墙（含墙高 alt）：勾上就同时画出墙的立体高度带，\n"
+            "不再单独设「墙高」开关")
+        # 4.5 「墙高」checklist 取消：只要显示墙就必须显示墙高
         # 画墙模式：勾选后在画布空白处拖一个矩形就是一道新墙（Esc 退出）
-        self.btn_newwall = QPushButton("画墙")
+        #self.btn_newwall = QPushButton("画墙")
+        self.btn_newwall = make_btn("icons8-wall.png", "画墙")
         self.btn_newwall.setCheckable(True)
         self.btn_newwall.setToolTip(
             "画墙模式：在画布空白处按住拖出一个矩形，\n"
             "松手就在那里新建一道 wall（Esc 或再点一次退出）")
         self.btn_newwall.toggled.connect(self.toggle_wall_draw)
-        # 游戏画面范围框：标出游戏里这一屏真正看得到的 320×240（默认关）
-        self.btn_viewbox = QPushButton("画面框")
+        # 4.5 游戏画面范围框改成纯图标按钮（默认关）
+        self.btn_viewbox = make_btn(
+            "icons8-full-screen-100.png",
+            "画出「游戏画面范围」框（快捷键 E）：\n"
+            "框里就是玩家在屏幕上真正看得到的那块，框外会压暗。\n"
+            "横向卷轴关卡：框沿关卡长度走；纵向卷轴关卡：框沿 z 深度走。\n"
+            "拖动框：默认框钉住不动、背景/panel/frontpanel 反向卷"
+            "（＝移动摄像机）；按住 Alt 拖才是旧的「框动、panel 钉死」")
         self.btn_viewbox.setCheckable(True)
         self.btn_viewbox.setChecked(False)
-        self.btn_viewbox.setToolTip(
-            "画出「游戏画面范围」框：\n"
-            "框里就是玩家在 320×240 屏幕上真正看得到的那块，框外会压暗。\n"
-            "横向卷轴关卡：框沿关卡长度走；纵向卷轴关卡：框沿 z 深度走")
         self.btn_viewbox.toggled.connect(self.toggle_viewbox)
-        self.btn_save = QPushButton("保存")
-        self.btn_save.clicked.connect(self.save_level)
-        self.btn_reload = QPushButton("重载")
-        self.btn_reload.clicked.connect(self.reload_level)
-        for w in (self.btn_map, self.btn_scr, self.btn_fit, self.sp_scroll,
+        # 视差跟随：全景模式下拖动画布时，把视野位置当摄像机，
+        # background 按 ratio 半速移动、panel 钉死 —— 一眼看出视差
+        self.ck_para = QCheckBox("视差跟随")
+        self.ck_para.setChecked(True)
+        self.ck_para.setToolTip(
+            "视差跟随（默认开）：全景模式里拖动画布时，把当前视野位置\n"
+            "当作游戏摄像机 —— background 按 ratio 半速跟着动、\n"
+            "panel 钉死在关卡空间，能直接看出两层的不同速。\n"
+            "关掉后摄像机恒为关卡起点，所有层都钉住。")
+        self.ck_para.toggled.connect(self._toggle_para)
+        # 4.5 「保存」「重载」移到关卡源码下方，和新增/删除生成点同一行
+        for w in (self.btn_fit,
                   self.btn_zin, self.btn_zout, self.btn_layout,
-                  self.ck_terrain, self.ck_wallalt, self.btn_newwall,
-                  self.btn_viewbox, self.btn_save, self.btn_reload):
+                  self.ck_terrain, self.btn_newwall,
+                  self.btn_viewbox, self.ck_para):
             bar.addWidget(w)
         bar.addStretch(1)
         mv.addLayout(bar)
         self.canvas = LevelMapCanvas(self)
         self.ck_terrain.stateChanged.connect(self.canvas.update)
-        self.ck_wallalt.toggled.connect(self._toggle_wall_alt)
+        # 显示墙时必然显示墙高（alt），不再有单独开关
         mv.addWidget(self.canvas, 1)
 
         # ---- 右：生成对象（文本编辑）+ 属性 ----
         right = QWidget()
         rv = QVBoxLayout(right)
         rv.setContentsMargins(2, 2, 2, 2)
-        gb2 = QGroupBox("生成对象（关卡源码，所见即所得）")
+        gb2 = QGroupBox("关卡设置脚本")
         g2 = QVBoxLayout(gb2)
         self.txt_objs = BorTextEdit()
         self.txt_objs.setFont(QFont("Consolas", 10))
         self.txt_objs.setLineWrapMode(QTextEdit.NoWrap)
-        self.txt_objs.setMinimumHeight(260)
+        self.txt_objs.setMinimumHeight(430)
         self.obj_highlighter = LevelHighlighter(self.txt_objs.document())
         # 行选对象 + 改完一行倒回文档（动画页同款的双向同步）
         self.txt_objs.cursorPositionChanged.connect(self._on_obj_cursor)
+        self.txt_objs.textChanged.connect(self._refresh_obj_dirty)
         self.txt_objs.setContextMenuPolicy(Qt.CustomContextMenu)
         self.txt_objs.customContextMenuRequested.connect(self._on_obj_ctx)
         g2.addWidget(self.txt_objs, 1)
-        # 错误汇总（具体哪几行错看编辑器里的红底）
-        self.lbl_obj_warn = QLabel("")
-        self.lbl_obj_warn.setProperty("role", "dim")
-        self.lbl_obj_warn.setWordWrap(True)
-        g2.addWidget(self.lbl_obj_warn)
+        # 4.7 报错不再用灰字铺一行：hover 到红 / 黄底行时用 tooltip 显示，
+        # 腾出来的纵向空间全留给关卡源码框。
+        self._obj_err_tips = {}          # 0 起行号 → 该行的报错文字
+        self.txt_objs.setMouseTracking(True)
+        self.txt_objs.viewport().setMouseTracking(True)
+        self.txt_objs.viewport().installEventFilter(self)
+        self.lbl_obj_warn = QLabel("")   # 保留对象兼容旧调用，不进布局
+        self.lbl_obj_warn.setVisible(False)
         row2 = QHBoxLayout()
-        self.btn_add = QPushButton("新增生成点")
+        row2.setSpacing(10)
+        # 无边框图标式按钮：加粗绿 ＋ / 加粗红 － / 天蓝斜体 z
+        _bstyle = ("QPushButton{background:transparent;border:none;"
+                   "font-size:17px;padding:0px 4px;}"
+                   "QPushButton:hover{background:#e8edf3;border-radius:4px;}")
+        self.btn_add = QPushButton("＋")
+        self.btn_add.setToolTip("新增生成点")
+        self.btn_add.setStyleSheet(
+            _bstyle.replace("font-size", "color:#2e9e4f;font-weight:bold;"
+                            "font-size"))
         self.btn_add.clicked.connect(self.add_spawn)
-        self.btn_del = QPushButton("删除")
+        self.btn_del = QPushButton("－")
+        self.btn_del.setToolTip("删除选中的生成点")
+        self.btn_del.setStyleSheet(
+            _bstyle.replace("font-size", "color:#c0392b;font-weight:bold;"
+                            "font-size"))
         self.btn_del.clicked.connect(self.del_spawn)
-        self.btn_zfix = QPushButton("z 拉回可走范围")
+        self.btn_zfix = QPushButton("z")
         self.btn_zfix.setToolTip("把选中（或全部）生成点的 z 夹回 "
                                  "zmin~zmax 之内")
+        self.btn_zfix.setStyleSheet(
+            _bstyle.replace("font-size", "color:#2aa7e0;font-style:italic;"
+                            "font-weight:bold;font-size"))
         self.btn_zfix.clicked.connect(self.fix_z)
-        row2.addWidget(self.btn_add)
-        row2.addWidget(self.btn_del)
-        row2.addWidget(self.btn_zfix)
+        # 4.5 「保存」「重载」移到关卡源码下方，和增删生成点同一行，
+        # 且都是不带文字、不带边框的纯图标按钮。
+        self.btn_save = make_btn(
+            "icons8-save.png", "保存关卡：把当前关卡 TXT 的改动写回磁盘",
+            self.save_level)
+        self.btn_reload = make_btn(
+            "icons8-sync.png",
+            "重载关卡：放弃编辑器里的改动，从磁盘重新读回当前 TXT",
+            self.reload_level)
+        for w in (self.btn_add, self.btn_del, self.btn_zfix,
+                  self.btn_save, self.btn_reload):
+            row2.addWidget(w)
+        row2.addStretch(1)
+        # #141 关卡源码有未保存编辑时，在源码框下面显示黄色标记
+        self.lbl_obj_dirty = QLabel("")
+        self.lbl_obj_dirty.setProperty("role", "warnText")
+        self.lbl_obj_dirty.setToolTip(
+            "关卡源码有尚未写回磁盘的改动（按下面的保存图标写回）")
+        row2.addWidget(self.lbl_obj_dirty)
         g2.addLayout(row2)
-        # 生成顺序：在**同一个 group 内**把选中的生成点往前 / 后挪一位
-        row2b = QHBoxLayout()
-        self.btn_up = QPushButton("↑ 提前")
-        self.btn_dn = QPushButton("↓ 推后")
-        self.btn_up.setToolTip("把这个生成点在组里往前挪一位（更早生成）\n"
-                               "画布列排模式下直接上下拖动也行（#1 #2 … 是顺序）")
-        self.btn_dn.setToolTip("把这个生成点在组里往后挪一位（更晚生成）\n"
-                               "不会跨到别的组去")
-        self.btn_up.clicked.connect(lambda: self.reorder_sel(-1))
-        self.btn_dn.clicked.connect(lambda: self.reorder_sel(1))
-        row2b.addWidget(self.btn_up)
-        row2b.addWidget(self.btn_dn)
-        g2.addLayout(row2b)
-        # 组过滤：点画布上的 group 条只显示这一组；恢复要按这个按钮
-        row3 = QHBoxLayout()
+        # 组过滤：点画布上的 group 条只显示这一组；
+        # 「显示全部」按钮放在画布下方（只在过滤生效时出现）
+        # 4.7 不再用一行灰字显示「显示全部 / 只看某组」：改走状态栏提示。
         self.lbl_group = QLabel("显示全部")
-        self.lbl_group.setProperty("role", "dim")
-        self.btn_all = QPushButton("显示全部")
+        self.lbl_group.setVisible(False)
+        self.btn_all = QPushButton("显示全部", self.canvas)
         self.btn_all.setToolTip("取消 group 过滤，把所有生成点都显示出来")
+        self.btn_all.setCursor(Qt.PointingHandCursor)
+        self.btn_all.setStyleSheet(
+            "QPushButton{background:rgba(245,247,250,235);color:#1d4e89;"
+            "border:1px solid #1d4e89;border-radius:4px;font-weight:bold;"
+            "padding:4px 14px;}"
+            "QPushButton:hover{background:#dceaff;}")
         self.btn_all.clicked.connect(lambda: self.select_group(None))
-        row3.addWidget(self.lbl_group, 1)
-        row3.addWidget(self.btn_all)
-        g2.addLayout(row3)
+        self.btn_all.setVisible(False)
         rv.addWidget(gb2, 1)
 
-        gb3 = QGroupBox("选中对象的属性")
+        gb3 = QGroupBox("选中对象的属性(如有更多需要请自行键入)")
         self.gb_obj = gb3
+        # 4.16-136 没明确选中任何实体时，右下角不应出现修实体属性的控件
+        gb3.setVisible(False)
         self.form = QFormLayout(gb3)
         self.ed_name = QLineEdit()
         self.ed_name.editingFinished.connect(self.apply_props)
@@ -2006,6 +2632,14 @@ class LevelPanel(QWidget):
         self.ck_boss = QCheckBox("boss")
         self.ed_alias = QLineEdit()
         self.ed_item = QLineEdit()
+        # 勾选框 / 文本框也要即时同步：以前只有数值框和实体名连着 apply_props，
+        # 结果 flip / boss / alias / item 改了不触发写回，得再碰一下别的字段
+        # 才同步到右上角源码 —— 这里把它们都接上（fill_form 用 _quiet 屏蔽，
+        # 回写时不会误触发）
+        for ck in (self.ck_health, self.ck_aggr, self.ck_flip, self.ck_boss):
+            ck.toggled.connect(self.apply_props)
+        for ed in (self.ed_alias, self.ed_item):
+            ed.editingFinished.connect(self.apply_props)
         # item 后面带一张掉落物品的 idle 首帧缩略图（裁掉背景色后的最大矩形）
         self.lbl_item_thumb = QLabel()
         self.lbl_item_thumb.setFixedSize(ITEM_TH_W, ITEM_TH_H)
@@ -2015,25 +2649,30 @@ class LevelPanel(QWidget):
         self.ck_map = QCheckBox()
         self.sp_map = self._spin(0, 14)
         self.ed_weapon = QLineEdit()
+        self.ck_map.toggled.connect(self.apply_props)
+        self.ed_weapon.editingFinished.connect(self.apply_props)
         self.lbl_info = QLabel("")
         self.lbl_info.setWordWrap(True)
-        self.form.addRow("实体名", self.ed_name)
-        # x / z / a 挤到一行（都是坐标，分三行太占地方）
-        self.form.addRow("x / z / a",
-                         self._row(QLabel("x"), self.sp_x,
+        # 4.6 控件区压到 6 行：实体名+alias 一行，flip/boss/map 一行，
+        # at 单独放最下面一行；weapon 不再给控件（需要就在源码里手写）。
+        # ed_weapon 变量保留（fill_form / apply_props 仍会读写它），但不进表单。
+        # #147 左侧固定标题列全部删掉，改成控件自带文字提示；
+        # at 挪到第二行 a 的后面（注意：源码里 at 仍写在 spawn 块
+        # 最后一行，写回逻辑完全不动，这里只改控件排布）。
+        self.form.addRow(self._row(QLabel("实体名"), self.ed_name,
+                                   QLabel("alias"), self.ed_alias))
+        # x / z / a / at 挤到一行（都是坐标 / 滚动位置）
+        self.form.addRow(self._row(QLabel("x"), self.sp_x,
                                    QLabel("z"), self.sp_z,
-                                   QLabel("a"), self.sp_a))
-        self.form.addRow("at（滚动位置）", self.sp_at)
-        # health / aggression 也放一行（各有勾选框 + 数值）
-        self.form.addRow("血量 / 攻击性",
-                         self._row(self.ck_health, self.sp_health,
-                                   self.ck_aggr, self.sp_aggr))
-        self.form.addRow("flip / boss", self._row(self.ck_flip, self.ck_boss))
-        self.form.addRow("alias", self.ed_alias)
-        self.form.addRow("item", self._row(self.ed_item, self.lbl_item_thumb))
-        self.form.addRow("map", self._row(self.ck_map, self.sp_map))
-        self.form.addRow("weapon", self.ed_weapon)
-        self.form.addRow("", self.lbl_info)
+                                   QLabel("a"), self.sp_a, 
+                                   self.ck_map, QLabel("map"), self.sp_map
+                                   ))
+        self.form.addRow(self._row(self.ck_health, self.sp_health,
+                                   self.ck_aggr, self.sp_aggr,
+                                   self.ck_flip, self.ck_boss))
+        self.form.addRow(self._row(QLabel("item"), self.ed_item,
+                                   self.lbl_item_thumb, QLabel("at"), self.sp_at))
+        self.form.addRow(self.lbl_info)
         rv.addWidget(gb3)
 
         # ---- 选中的 group：两个参数（最小 / 最大实体数）可编辑 ----
@@ -2047,31 +2686,45 @@ class LevelPanel(QWidget):
         self.sp_gmax = self._gspin(0, 999)
         self.sp_gat = self._gspin(0, 999999)
         gf.addRow("", self.lbl_group_info)
-        gf.addRow("最小实体数", self.sp_gmin)
-        gf.addRow("最大实体数", self.sp_gmax)
-        gf.addRow("at（滚动位置）", self.sp_gat)
+        # 4.6 编辑 group 时 max / min / at 挤到一行
+        gf.addRow("min / max / at",
+                  self._row(QLabel("min"), self.sp_gmin,
+                            QLabel("max"), self.sp_gmax,
+                            QLabel("at"), self.sp_gat))
         gb_g.setVisible(False)
         rv.addWidget(gb_g)
 
         # ---- 选中的 wall（地形）：只有选中墙时才显示 ----
-        self.gb_wall = QGroupBox("选中的墙（wall）")
+        self.gb_wall = QGroupBox("墙设置")
         wf = QFormLayout(self.gb_wall)
         self._wsp = {}
-        for key, lab, lo, hi in (
-                ("x", "x（关卡位置）", -9999, 999999),
-                ("z", "z（底边深度）", -999, 999),
-                ("ul", "左上 ul", -9999, 9999),
-                ("ur", "右上 ur", -9999, 9999),
-                ("ll", "左下 ll", -9999, 9999),
-                ("lr", "右下 lr", -9999, 9999),
-                ("dep", "深度 depth", 1, 9999),
-                ("alt", "高度 alt", 0, 999999),
-                ("type", "type", 0, 999)):
+        for key, lo, hi in (
+                ("x", -9999, 999999),
+                ("z", -999, 999),
+                ("ul", -9999, 9999),
+                ("ur", -9999, 9999),
+                ("ll", -9999, 9999),
+                ("lr", -9999, 9999),
+                ("dep", 1, 9999),
+                ("alt", 0, 999999),
+                ("type", 0, 999)):
             s = QSpinBox()
             s.setRange(lo, hi)
             s.valueChanged.connect(self.apply_wall)
             self._wsp[key] = s
-            wf.addRow(lab, s)
+        # #153：和实体生成设置一样，不再用「左边标签 + 右边控件」的两列
+        # 形式，改成每行一个整行控件（文字内嵌在行里）。四行分别是
+        # x/z、四个角、深度/高度、type；「关卡位置」「底边深度」这类
+        # 解释性文字全部去掉。
+        wf.addRow(self._row(QLabel("x"), self._wsp["x"],
+                            QLabel("z"), self._wsp["z"]))
+        wf.addRow(self._row(QLabel("左上"), self._wsp["ul"],
+                            QLabel("右上"), self._wsp["ur"],
+                            QLabel("左下"), self._wsp["ll"],
+                            QLabel("右下"), self._wsp["lr"]))
+        wf.addRow(self._row(QLabel("深度"), self._wsp["dep"],
+                            QLabel("高度"), self._wsp["alt"]))
+        wf.addRow(self._row(QLabel("type"), self._wsp["type"]))
         wr = QHBoxLayout()
         self.btn_wdel = QPushButton("删除墙")
         self.btn_wdel.clicked.connect(self.del_wall)
@@ -2082,24 +2735,7 @@ class LevelPanel(QWidget):
         wf.addRow(wr)
         self.gb_wall.setVisible(False)
         rv.addWidget(self.gb_wall)
-        rv.addStretch(1)
-
-        # z 范围（写回 levels.txt）
-        gb4 = QGroupBox("z 范围（写回 levels.txt）")
-        g4 = QHBoxLayout(gb4)
-        self.sp_zmin = self._spin(0, 999)
-        self.sp_zmax = self._spin(0, 999)
-        self.sp_bgh = self._spin(0, 999)
-        self.btn_z = QPushButton("应用 z")
-        self.btn_z.clicked.connect(self.apply_z)
-        g4.addWidget(QLabel("min"))
-        g4.addWidget(self.sp_zmin)
-        g4.addWidget(QLabel("max"))
-        g4.addWidget(self.sp_zmax)
-        g4.addWidget(QLabel("BG"))
-        g4.addWidget(self.sp_bgh)
-        g4.addWidget(self.btn_z)
-        rv.addWidget(gb4)
+        # 右下角不留空：源码框（gb2 已经是 stretch 1）尽量往下撑满
 
         sp.addWidget(left)
         sp.addWidget(mid)
@@ -2129,9 +2765,8 @@ class LevelPanel(QWidget):
         s.valueChanged.connect(self.apply_group)
         return s
 
-    def _toggle_wall_alt(self, on):
-        self.canvas.show_wall_alt = bool(on)
-        self.canvas.update()
+    # 4.5 「墙高」开关已删除：show_wall_alt 恒为 True，
+    # 只要显示墙就必然画出 alt 高度带。
 
     # ---------------- 载入 ----------------
     def sync_from_bor(self, silent=True):
@@ -2187,11 +2822,30 @@ class LevelPanel(QWidget):
         self._do_load(p)
 
     def load_levels(self):
-        d = self.bor.data_dir if (self.bor and self.bor.data_dir) else "."
-        p, _ = QFileDialog.getOpenFileName(
-            self, "选择 levels.txt", d, "levels.txt (levels.txt);;*.txt")
-        if p:
-            self._do_load(p)
+        """刷新：只重载**当前 data 目录**下的 levels.txt。
+
+        4.1 起不再弹选文件对话框 —— 中途切到别的 levels.txt 会让关卡
+        资源根目录、doc.ref、z 范围全乱套。要换 data 目录请到动画页导入。
+        """
+        b = self.bor
+        d = b.data_dir if (b and b.data_dir) else (
+            os.path.dirname(self.levels_path) if self.levels_path else "")
+        p = os.path.join(d, "levels.txt") if d else ""
+        if not p or not os.path.exists(p):
+            QMessageBox.information(
+                self, "刷新列表",
+                "当前 data 目录下没有 levels.txt。\n"
+                "请先在动画编辑页导入含 levels.txt 的 data 目录。")
+            return
+        if self._dirty():
+            r = QMessageBox.question(
+                self, "刷新列表",
+                "当前关卡有未保存的修改，刷新会丢弃它们。是否继续？",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if r != QMessageBox.Yes:
+                return
+        self._do_load(p)
+        self.status_tip("已重载 levels.txt")
 
     def _apply_video_defaults(self):
         """没写 z 行的关卡：引擎用视频模式的默认范围（video 1 → 182~264），
@@ -2211,10 +2865,12 @@ class LevelPanel(QWidget):
             return
         self._apply_video_defaults()
         self.levels_path = path
+        self._levels_saved = self.levels.to_text()   # 刚读进来，还算干净
         self.clear_cache()
         self.doc = None
         self._cur_path = ""
         self._refresh_level_list()
+        self._refresh_levels_btn()
         it = self.tree_levels.currentItem()
         if it is None:                      # 树里选不上就取第一个关卡
             it = self._first_level_item()
@@ -2234,11 +2890,25 @@ class LevelPanel(QWidget):
         return None
 
     def on_level_picked(self, item, _prev=None):
+        def _rollback():
+            """#150：切换失败 / 取消时，把树的选中恢复到切换前的关卡条目。
+
+            信号槽里同步 blockSignals + setCurrentItem 是生效的（已实测），
+            所以不需要改信号连接方式，只要每个失败分支都别忘了回滚。
+            """
+            self.tree_levels.blockSignals(True)
+            try:
+                self._select_entry(self._cur_path)
+            finally:
+                self.tree_levels.blockSignals(False)
+
         if item is None or self.levels is None:
+            _rollback()
             return
         data = item.data(0, Qt.UserRole)
         if not data or data[0] != "file":
-            return                          # set 节点 / 结构子段不可选
+            _rollback()                     # set 节点 / 结构子段不可选
+            return
         e = data[1]
         # 有未保存的修改：切换前问一句（保存 / 放弃 / 取消）
         if self.doc is not None and e.path != self._cur_path and self._dirty():
@@ -2249,24 +2919,26 @@ class LevelPanel(QWidget):
                 QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel,
                 QMessageBox.Yes)
             if r == QMessageBox.Cancel:
-                self.tree_levels.blockSignals(True)
-                self._select_entry(self._cur_path)
-                self.tree_levels.blockSignals(False)
+                _rollback()
                 return
             if r == QMessageBox.Yes:
                 try:
                     self.doc.save()
                 except Exception as ex:
                     QMessageBox.warning(self, "保存失败", str(ex))
+                    _rollback()             # #150：保存失败＝切换失败
+                    return
                 self._remember()
         path = bl.resolve_path(self.root_dirs, e.path)
         if path is None:
             QMessageBox.warning(self, "找不到关卡文件", e.path)
+            _rollback()
             return
         try:
             self.doc = bl.LevelDoc(path)
         except Exception as ex:
             QMessageBox.warning(self, "解析失败", str(ex))
+            _rollback()
             return
         self.doc.ref = e
         self._cur_path = e.path
@@ -2278,9 +2950,9 @@ class LevelPanel(QWidget):
         self.canvas.group_sel = None      # 换关卡就别再卡在某个组上
         self.canvas.wall_sel = None
         self.canvas.vb_pos = None         # 画面框回到关卡起点
-        self.gb_wall.setVisible(False)
-        self.gb_group.setVisible(False)
+        self._hide_obj_forms()           # 换关卡＝没选中任何对象
         self.lbl_group.setText("显示全部")
+        self.btn_all.setVisible(False)
         self.refresh_props()
         self.refresh_objs()
         self.canvas_fit()
@@ -2303,6 +2975,26 @@ class LevelPanel(QWidget):
 
     def _remember(self):
         self._saved = self.doc.to_text() if self.doc else ""
+        self._refresh_obj_dirty()
+
+    def _refresh_obj_dirty(self, *_a):
+        """#141 关卡源码框下面的黄色「未保存」标记。
+
+        用户敲完字还没换行时，文本还没倒回 doc，所以除了 doc 的存盘
+        基线，也要直接比编辑器里的文本；结构化编辑（按钮 / 画布拖动）
+        改的是 doc，那条由 refresh_objs() 末尾的调用兜住。
+        """
+        lab = getattr(self, "lbl_obj_dirty", None)
+        if lab is None:
+            return
+        try:
+            base = getattr(self, "_saved", "") or ""
+            dirty = (self.doc is not None
+                     and (self.txt_objs.toPlainText() != base
+                          or self.doc.to_text() != base))
+        except Exception:
+            dirty = False
+        lab.setText("● 未保存" if dirty else "")
 
     # ---------------- 撤销 / 重做（关卡文本 + levels.txt 的快照） ----------------
     def _cur_snap(self):
@@ -2374,7 +3066,7 @@ class LevelPanel(QWidget):
         self.clear_cache()
         self.refresh_props()
         self.refresh_objs()
-        self.gb_group.setVisible(False)
+        self._hide_obj_forms()
         self.canvas.update()
 
     # ---------------- 关卡树（set 层次） ----------------
@@ -2397,12 +3089,21 @@ class LevelPanel(QWidget):
                     return it
         return None
 
+    def _expand_level_roots(self):
+        """只展开 set / 伪根节点：每关的「设置」子节点默认收起。"""
+        tv = self.tree_levels
+        tv.collapseAll()
+        for r in range(tv.topLevelItemCount()):
+            tv.expandItem(tv.topLevelItem(r))
+
     def _refresh_level_list(self):
         """按当前的 levels.txt 重建关卡树（set 为根、关卡为叶子；
+        每关的 branch / z / BG 作为它的下一层信息默认收起；
         scene / next / end 这类结构子段也列出来，灰字不可选）。"""
         tv = self.tree_levels
         if self.levels is None:
             return
+        self._refresh_levels_btn()       # 列表一变就顺带更新“保存列表”状态
         tv.blockSignals(True)
         cur_path = self._cur_path
         tv.clear()
@@ -2434,21 +3135,41 @@ class LevelPanel(QWidget):
                 parent = roots.get(e.set_name, cur_root)
                 if parent is None:
                     continue
+                # 4.16-135：主行只留关卡名，branch / z / BG 作为它的
+                # **下一层信息**挂成子节点并默认收起，一行塞太多东西太乱。
+                # scene / next / end 是结构字段、不是 level 设置，仍挂在
+                # set 根下，不进这一层（见下面的 c in (...) 分支）。
                 it = QTreeWidgetItem(parent, [e.label])
                 it.setToolTip(0, f"{e.path}\nz {e.zmin}~{e.zmax}"
-                              + (f"\nset: {e.set_name}" if e.set_name else ""))
+                              + (f"\nset: {e.set_name}" if e.set_name else "")
+                              + "\n双击：编辑 branch / z 范围")
                 it.setData(0, Qt.UserRole, ("file", e))
+                bits = []
+                if e.branch:
+                    bits.append(f"branch　{e.branch}")
+                bits.append(f"z　{int(e.zmin)}~{int(e.zmax)}")
+                bits.append(f"BG　{int(e.bgheight)}")
+                for bit in bits:
+                    sub = QTreeWidgetItem(it, [bit])
+                    sub.setToolTip(
+                        0, "这一关的设置；双击同样可以编辑 branch / z 范围")
+                    # 复用 ("file", e)：双击子节点也能弹关卡设置窗口
+                    sub.setData(0, Qt.UserRole, ("file", e))
+                    self._non_sel(sub)
                 if e.path == cur_path:
                     sel = it
             elif c in ("scene", "end", "next"):
-                # 结构子段：不是关卡，列出来只是让结构一眼看清
+                # 结构子段：不是关卡，列出来只是让结构一眼看清；
+                # 右键可删除该字段，scene 双击可改路径
                 if cur_root is None:
                     continue
                 it = QTreeWidgetItem(cur_root, [ln.raw.strip()])
-                it.setToolTip(0, "结构子段（不可选）")
-                it.setForeground(0, MARK_DIM)
+                it.setToolTip(0, f"{c} 字段：右键删除"
+                              + ("，双击改路径" if c == "scene" else ""))
+                it.setForeground(0, SUB_COLORS.get(c, MARK_DIM))
+                it.setData(0, Qt.UserRole, ("sub", i, c))
                 self._non_sel(it)
-        tv.expandAll()
+        self._expand_level_roots()
         if sel is not None:
             tv.setCurrentItem(sel)
             tv.scrollToItem(sel)
@@ -2456,8 +3177,8 @@ class LevelPanel(QWidget):
 
     # ---------------- set 段的编辑（右键菜单 / 新建按钮） ----------------
     def _on_levels_ctx(self, pos):
-        """关卡树右键：set 节点 → 改 / 删 / 加基本设置，插子段；
-        关卡条目 → 删除该条记录。"""
+        """4.3 右键菜单：set 有「删除 set」「修改 set 设置」；
+        结构子段可删；关卡条目可删记录，并能「添加」next/end/scene。"""
         tv = self.tree_levels
         it = tv.itemAt(pos)
         if it is None or self.levels is None:
@@ -2466,53 +3187,232 @@ class LevelPanel(QWidget):
         if not data:
             return
         m = QMenu(self)
-        acts = []
+        add_menu = None
         if data[0] == "set":
             b = self.levels.block_by_name(data[1])
             if b is None:
                 return
-            if b.settings:
-                sub_e = m.addMenu("修改设置…")
-                sub_d = m.addMenu("删除设置…")
-                for cmd in sorted(b.settings):
-                    li, args = b.settings[cmd]
-                    a = sub_e.addAction(f"{cmd}\t{' '.join(args)}")
-                    a.setData(("edit", b.name, cmd))
-                    acts.append(a)
-                    a = sub_d.addAction(f"{cmd}\t{' '.join(args)}")
-                    a.setData(("del", b.name, cmd))
-                    acts.append(a)
-            a = m.addAction("添加设置字段…")
-            a.setData(("add", b.name))
-            acts.append(a)
-            m.addSeparator()
-            sub_i = m.addMenu("在此 set 末尾插入子段…")
-            for cmd, tip in (("branch", "分支关卡标题"),
-                             ("scene", "播放一段剧情 scene（txt 路径）"),
-                             ("next", "过关后接着下一关"),
-                             ("end", "set / 分支结束")):
-                a = sub_i.addAction(f"{cmd} — {tip}")
-                a.setData(("ins", b.name, cmd))
-                acts.append(a)
+            a_del = m.addAction("删除 set")
+            a_edit = m.addAction("修改 set 设置…")
+        elif data[0] == "sub":
+            a_del = m.addAction(f"删除 {data[2]} 字段")
+            a_edit = None
         else:
-            a = m.addAction("删除这条关卡记录（连带它的 branch / z 行）")
-            a.setData(("delfile", None, None))
-            acts.append(a)
+            a_del = m.addAction("删除这条关卡记录")
+            a_edit = None
+            # #148 关卡条目：加「添加」子菜单。next / end / scene 是
+            # levels.txt 里 set 块的结构字段，不是关卡 TXT 本身。
+            add_menu = QMenu("添加", m)
+            for cmd in ("next", "end", "scene"):
+                a = add_menu.addAction(cmd)
+                a.setData(cmd)
+            m.addMenu(add_menu)
         act = m.exec_(tv.viewport().mapToGlobal(pos))
         if act is None:
             return
-        kind, name, cmd = act.data()
-        b = self.levels.block_by_name(name) if name else None
-        if kind == "edit":
-            self._edit_set_setting(b, cmd)
-        elif kind == "del":
-            self._del_set_setting(b, cmd)
-        elif kind == "add":
-            self._add_set_setting(b)
-        elif kind == "ins":
-            self._ins_set_sub(b, cmd)
-        elif kind == "delfile":
-            self._del_level_entry(data[1])
+        if act is a_del:
+            if data[0] == "set":
+                self._del_set(self.levels.block_by_name(data[1]))
+            elif data[0] == "sub":
+                self._del_sub_line(data[1], data[2])
+            else:
+                self._del_level_entry(data[1])
+        elif a_edit is not None and act is a_edit:
+            self._edit_set_settings(self.levels.block_by_name(data[1]))
+        elif add_menu is not None and act.data() in ("next", "end", "scene"):
+            self._add_level_sub(data[1], str(act.data()))
+
+    def _add_level_sub(self, e, cmd):
+        """#148 给关卡所属的 set 添加一条结构字段并写回 levels.txt。
+
+        scene / next 需要参数，end 一般不带参数；用输入框问一次，留空
+        就写一条不带参数的命令（之后可双击改）。add_sub 改的是
+        levels.txt 的内存结构，_levels_edited() 会直接落盘 + 重建整棵树。
+        """
+        L = self.levels
+        if L is None or e is None:
+            return
+        b = None
+        for x in L.set_blocks:
+            if x.name == (e.set_name or ""):
+                b = x
+                break
+        if b is None and L.set_blocks:
+            b = L.set_blocks[0]
+        if b is None:
+            QMessageBox.information(
+                self, "添加字段",
+                "当前 levels.txt 里没有 set 块，无法添加 " + cmd + " 字段。")
+            return
+        tip = {"scene": "scene 的 txt 路径（相对 data）",
+               "next": "next 的目标（关卡路径 / set 名）",
+               "end": "end 的参数（一般留空）"}.get(cmd, cmd)
+        v, ok = QInputDialog.getText(
+            self, "添加 " + cmd + " 字段", tip + "：", QLineEdit.Normal, "")
+        if not ok:
+            return
+        args = v.split() if v.strip() else []
+        self._snapshot()
+        L.add_sub(b, cmd, args)
+        self._levels_edited()
+        self.status_tip(f"已添加 {cmd} 字段并写回 levels.txt")
+
+    # ---- 4.2 双击编辑：关卡条目（branch / z）、scene 子段、set 设置 ----
+    def _on_levels_dbl(self, item, _col=0):
+        if item is None or self.levels is None:
+            return
+        data = item.data(0, Qt.UserRole)
+        if not data:
+            return
+        if data[0] == "file":
+            self._edit_level_entry(data[1])
+        elif data[0] == "sub" and data[2] == "scene":
+            self._edit_sub_line(data[1], data[2])
+        elif data[0] == "set":
+            self._edit_set_settings(self.levels.block_by_name(data[1]))
+
+    def _edit_level_entry(self, e):
+        """双击关卡条目：一个窗口里改 branch 和 z 范围（直接写 levels.txt）。"""
+        if e is None or self.levels is None:
+            return
+        L = self.levels
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"关卡设置 — {e.label}")
+        f = QFormLayout(dlg)
+        ed_branch = QLineEdit(e.branch or "")
+        ed_branch.setToolTip("分支标题；留空表示不写 branch 行")
+        sp_zmin = QSpinBox()
+        sp_zmax = QSpinBox()
+        sp_bgh = QSpinBox()
+        for sp in (sp_zmin, sp_zmax, sp_bgh):
+            sp.setRange(0, 99999)
+        sp_zmin.setValue(int(e.zmin))
+        sp_zmax.setValue(int(e.zmax))
+        sp_bgh.setValue(int(e.bgheight))
+        f.addRow("branch", ed_branch)
+        f.addRow("z 范围", self._row(QLabel("min"), sp_zmin,
+                                    QLabel("max"), sp_zmax,
+                                    QLabel("BG"), sp_bgh))
+        f.addRow(QLabel("set：" + (e.set_name or "（无 set）")))
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.accepted.connect(dlg.accept)
+        bb.rejected.connect(dlg.reject)
+        f.addRow(bb)
+        if dlg.exec_() != QDialog.Accepted:
+            return
+        self._snapshot()
+        br = ed_branch.text().strip()
+        if e.branch_line is not None and 0 <= e.branch_line < len(L.lines) \
+                and L.lines[e.branch_line].cmd() == "branch":
+            if br:
+                bl.write_line(L.lines[e.branch_line], "branch", [br])
+            else:
+                del L.lines[e.branch_line]
+        elif br:
+            L.lines.insert(e.line, bl.Line(bl.canon("branch", [br], "\t")))
+        L._parse()
+        e2 = next((x for x in L.entries if x.path == e.path), None)
+        if e2 is not None:
+            L.set_entry_z(e2, sp_zmin.value(), sp_zmax.value(),
+                          sp_bgh.value())
+        self._levels_edited()
+
+    def _edit_sub_line(self, li, cmd):
+        """scene 等结构子段双击：改它的参数（scene 就是 txt 路径）。"""
+        L = self.levels
+        if L is None or not (0 <= li < len(L.lines)):
+            return
+        ln = L.lines[li]
+        v, ok = QInputDialog.getText(
+            self, f"修改 {cmd} 字段", "新值：", QLineEdit.Normal,
+            " ".join(ln.args()))
+        if not ok:
+            return
+        self._snapshot()
+        bl.write_line(ln, cmd, v.split())
+        L._parse()
+        self._levels_edited()
+
+    def _del_sub_line(self, li, cmd):
+        L = self.levels
+        if L is None or not (0 <= li < len(L.lines)):
+            return
+        r = QMessageBox.question(
+            self, "删除字段", f"删掉这条 {cmd} 字段？")
+        if r != QMessageBox.Yes:
+            return
+        self._snapshot()
+        del L.lines[li]
+        L._parse()
+        self._levels_edited()
+
+    # ---- 4.3 set 设置：弹窗键值表，增删改后直接应用 levels.txt ----
+    def _edit_set_settings(self, b):
+        if b is None:
+            return
+        dlg = SetSettingsDialog(self, b.name, b.settings)
+        if dlg.exec_() != QDialog.Accepted:
+            return
+        self._apply_set_settings(b, dlg.result_settings())
+
+    def _apply_set_settings(self, b, wanted):
+        if b is None or self.levels is None:
+            return
+        name = b.name
+        self._snapshot()
+        cur = {k: list(v[1]) for k, v in
+               (self.levels.block_by_name(name).settings.items())}
+        for k, args in wanted.items():
+            blk = self.levels.block_by_name(name)
+            if blk is None:
+                break
+            if cur.get(k) != args:
+                self.levels.set_setting(blk, k, args)
+        for k in cur:
+            if k in wanted:
+                continue
+            blk = self.levels.block_by_name(name)
+            if blk is None:
+                break
+            self.levels.del_setting(blk, k)
+        self._levels_edited()
+        self.status_tip(f"set {name} 的设置已写入 levels.txt")
+
+    def del_set_current(self):
+        b = self._cur_set_block()
+        if b is None:
+            self.status_tip("没有可删除的 set")
+            return
+        self._del_set(b)
+
+    def _del_set(self, b):
+        """删除整个 set 段（set 行 + 设置 + 它下面所有 file / z / branch 行）。"""
+        if b is None or self.levels is None:
+            return
+        L = self.levels
+        start = b.line
+        end = len(L.lines)
+        for nb in L.set_blocks:
+            if nb.line > start:
+                end = nb.line
+                break
+        r = QMessageBox.question(
+            self, "删除 set",
+            f"删掉整个 set {b.name} 段？\n\n"
+            f"（含 {len(b.entries)} 条关卡记录；关卡 txt 文件本身不删）")
+        if r != QMessageBox.Yes:
+            return
+        self._snapshot()
+        del L.lines[start:end]
+        L._parse()
+        self._levels_edited()
+        if self._cur_path and not any(x.path == self._cur_path
+                                      for x in L.entries):
+            self._cur_path = ""
+            it = self._first_level_item()
+            if it is not None:
+                self.tree_levels.setCurrentItem(it)
+        self.status_tip(f"已删除 set {b.name}")
 
     def _levels_edited(self):
         """levels.txt 改完的统一收尾：写盘 + 重建树 + 重新挂上 doc.ref。
@@ -2645,7 +3545,7 @@ class LevelPanel(QWidget):
         self._snapshot()
         b = self.levels.add_set(name.strip())
         self._levels_edited()
-        self.tree_levels.expandAll()
+        self._expand_level_roots()
         self.status_tip(f"已新建 set {b.name if b else name}"
                         "（右键可加 lives / credits 等设置）")
 
@@ -2698,10 +3598,12 @@ class LevelPanel(QWidget):
         d = self.doc
         if d is None:
             return
-        for cmd in sorted(d.props):
+        for cmd in sorted(d.props, key=bl.ci_key):
             for i, a in d.props[cmd]:
                 it = QTreeWidgetItem(self.tree_props, [cmd, " ".join(a)])
                 it.setData(0, Qt.UserRole, i)
+                # 4.8 值列可就地编辑（双击第 1 列进入编辑）
+                it.setFlags(it.flags() | Qt.ItemIsEditable)
         self.tree_props.resizeColumnToContents(0)
         zmin, zmax, bg = d.z_range()
         with self._quiet():
@@ -2711,20 +3613,42 @@ class LevelPanel(QWidget):
         # 注意：这里**不能** _remember() —— refresh_props 也会被编辑后调用，
         # 一 _remember 就把“未保存”冲掉了。基线只在载入 / 保存成功时记。
 
-    def edit_prop(self, item, col):
-        d = self.doc
-        if d is None or item is None:
+    def _on_prop_picked(self, item, _prev):
+        """选中关卡属性（level header）的某一条 → 源码框跳到那行并淡黄闪光。"""
+        if item is None or self.doc is None or self._loading:
             return
-        cmd = item.text(0)
         idx = item.data(0, Qt.UserRole)
-        old = d.lines[idx].args()
-        v, ok = QInputDialog.getText(self, f"改 {cmd}", "新值：",
-                                     QLineEdit.Normal, " ".join(old))
-        if not ok:
+        if not isinstance(idx, int) or idx < 0:
             return
-        bl.write_line(d.lines[idx], cmd, v.split())
+        self._loading = True
+        try:
+            self.txt_objs.flash_line(idx, focus=False)
+        finally:
+            self._loading = False
+        self._obj_line = self.txt_objs.textCursor().blockNumber()
+
+    def edit_prop(self, item, col):
+        """4.8 双击值列 → 直接在列表里改，不再弹输入框。"""
+        if item is None or self.doc is None or col != 1:
+            return
+        self.tree_props.editItem(item, 1)
+
+    def _on_prop_edited(self, item, col):
+        """就地编辑结束：把新值写回那一行（多余参数照旧保留）。"""
+        d = self.doc
+        if d is None or item is None or col != 1 or self._loading:
+            return
+        idx = item.data(0, Qt.UserRole)
+        if not isinstance(idx, int) or not (0 <= idx < len(d.lines)):
+            return
+        bl.write_line(d.lines[idx], item.text(0),
+                      item.text(1).strip().split())
         d._parse()
-        self.refresh_props()
+        self.tree_props.blockSignals(True)
+        try:
+            self.refresh_props()
+        finally:
+            self.tree_props.blockSignals(False)
         self.canvas.update()
 
     def apply_z(self, silent=False):
@@ -2746,6 +3670,8 @@ class LevelPanel(QWidget):
         except Exception as ex:
             QMessageBox.warning(self, "写入失败", str(ex))
             return
+        self._levels_saved = self.levels.to_text()   # 已经落盘，清掉改动标记
+        self._refresh_levels_btn()
         # 重新定位到同一条记录（set_entry_z 会重建列表）
         for k, x in enumerate(self.levels.entries):
             if x.path == e.path:
@@ -2753,7 +3679,7 @@ class LevelPanel(QWidget):
                 break
         self.canvas.update()
         if not silent:
-            QMessageBox.information(self, "z 范围", "已写回 levels.txt。")
+            self.status_tip("已写回 levels.txt（z 范围）。")
 
     def drag_zline(self, which, z):
         """画布上拖 zmin / zmax 虚线：实时改右下角数值，画布跟着动。
@@ -2778,23 +3704,72 @@ class LevelPanel(QWidget):
             e.zmin, e.zmax = int(zmin), int(zmax)
         self.canvas.update()
 
+    def _z_live(self, _v=0):
+        """z 范围数值框改动 → 画布即时预览（只改内存，不落盘）。
+
+        「应用 z」才写回 levels.txt；这里先把 zmin / zmax / BGheight 同步到
+        doc.ref 上让画布立刻重画，改起来能直接看到 zmin/zmax 虚线和可走区
+        跟着动。
+        """
+        if self._loading or self.doc is None:
+            return
+        e = self.doc.ref
+        if e is None:
+            return
+        e.zmin = self.sp_zmin.value()
+        e.zmax = self.sp_zmax.value()
+        e.bgheight = self.sp_bgh.value()
+        self.canvas.update()
+
     # ---------------- 生成对象（文本编辑，所见即所得） ----------------
-    def refresh_objs(self, keep_sel=True):
+    @staticmethod
+    def _diff_marks(old, new):
+        """两份文本的差异行：增=绿 / 删=红 / 改=黄（和动画页对照模式同款）。"""
+        a = old.splitlines()
+        b = new.splitlines()
+        marks = []
+        for tag, i1, _i2, j1, j2 in difflib.SequenceMatcher(
+                a=a, b=b, autojunk=False).get_opcodes():
+            if tag == "equal":
+                continue
+            if tag == "insert":
+                marks += [(j, FLASH_ADD) for j in range(j1, j2)]
+            elif tag == "delete":
+                marks.append((min(i1, max(0, len(b) - 1)), FLASH_DEL))
+            else:                                  # replace
+                marks += [(j, FLASH_MOD) for j in range(j1, j2)]
+        return [m for m in marks if m[0] >= 0]
+
+    def refresh_objs(self, keep_sel=True, flash=False):
         """把关卡文本刷进编辑器 + 重算错误行标记。
 
         结构化编辑（按钮 / 画布拖动）改的是 doc，这里把 doc 倒回编辑器；
         编辑器里敲的字由 _sync_obj_text 走反方向。
+        flash=True：结构化编辑后调用——文本对应行跳转 + 闪光动画
+        （绿=增 红=删 黄=改，和动画编辑页的对照模式一致）。
         """
         d = self.doc
         txt = d.to_text() if d is not None else ""
-        if self.txt_objs.toPlainText() != txt:
+        old = self.txt_objs.toPlainText()
+        if old != txt:
+            marks = self._diff_marks(old, txt) if flash else []
             # 屏蔽信号：setPlainText 会把光标弹回第 0 行，
             # 不能让它触发 _on_obj_cursor（选对象 / 同步）
             self.txt_objs.blockSignals(True)
             self.txt_objs.setPlainText(txt)
             self.txt_objs.blockSignals(False)
             self._obj_line = -1
+            if marks:
+                # flash 会移动光标：挡一下 _on_obj_cursor / _pick_obj_at_line，
+                # 免得跳行被当成“用户点了那一行”去改选中对象
+                self._loading = True
+                try:
+                    self.txt_objs.flash_lines(marks, focus=False)
+                finally:
+                    self._loading = False
+                self._obj_line = self.txt_objs.textCursor().blockNumber()
         self._update_obj_marks()
+        self._refresh_obj_dirty()
 
     def _update_obj_marks(self):
         """编辑器里的错误行标记 + 底下那行错误汇总。
@@ -2804,13 +3779,15 @@ class LevelPanel(QWidget):
         - group 的 min 和组内实际实体数不符 → 黄底
         """
         d = self.doc
-        marks, msgs = [], []
+        marks, msgs, tips = [], [], {}
         if d is not None:
             zmin, zmax, _ = d.z_range()
+            _sd, vert = d.scroll_dir()
             for i, o in enumerate(d.objects):
                 if o.cmd == "spawn":
                     why = []
-                    if o.z_out(zmin, zmax):
+                    # #145 竖向卷轴不判 z 越界（z 范围随上下滚动）
+                    if not vert and o.z_out(zmin, zmax):
                         why.append(f"z={o.z} 不在可走范围 "
                                    f"{int(zmin)}~{int(zmax)}")
                     if self.canvas._ent_bad(o.name):
@@ -2818,22 +3795,20 @@ class LevelPanel(QWidget):
                                    or "实体未找到")
                     if why:
                         marks.append((o.line, ERR_BG))
-                        msgs.append(f"行{o.line + 1}：{o.name} — "
-                                    + "；".join(why))
+                        why_txt = f"{o.name} — " + "；".join(why)
+                        tips[o.line] = why_txt
+                        msgs.append(f"行{o.line + 1}：" + why_txt)
                 elif o.cmd == "group" and o.args:
                     n = len(d.group_members(i))
                     mn = bl._i(o.args[0])
                     if mn != n:
                         marks.append((o.line, NOTE_BG))
-                        msgs.append(f"行{o.line + 1}：group min {mn} "
-                                    f"≠ 组内实体数 {n}")
+                        tips[o.line] = (f"group min {mn} "
+                                        f"≠ 组内实体数 {n}")
+                        msgs.append(f"行{o.line + 1}：" + tips[o.line])
         self.txt_objs.set_error_lines(marks)
-        if msgs:
-            self.lbl_obj_warn.setText("⚠ " + "；".join(msgs[:3])
-                                      + ("…" if len(msgs) > 3 else ""))
-        else:
-            self.lbl_obj_warn.setText("")
-        self.lbl_obj_warn.setVisible(bool(msgs))
+        # 4.7 不再铺一行灰字汇总：逐行报错留着给 hover tooltip 用。
+        self._obj_err_tips = tips
 
     def _on_obj_cursor(self):
         """光标换行 = 上一行改完了：先把文本倒回文档，再选光标所在对象。"""
@@ -2935,20 +3910,40 @@ class LevelPanel(QWidget):
         self._sync_obj_text()            # 模板立刻生效（画布 / 标记更新）
         self._pick_obj_at_line(c.blockNumber())
 
+    def _place_btn_all(self):
+        """把「显示全部」按钮钉在画布底部中间（画布缩放时也要跟着）。"""
+        b = self.btn_all
+        b.adjustSize()
+        b.move(max(0, (self.canvas.width() - b.width()) // 2),
+               max(0, self.canvas.height() - b.height()
+                   - 14 - RULER_H))   # 4.10 别压住底部标尺带
+
     def select_group(self, i):
-        """点画布上的 group 条 → 只看这一组的实体；None = 全部显示。"""
-        if i is not None and (self.doc is None or not
-                              (0 <= i < len(self.doc.objects))):
+        """点画布上的 group 条 → 只看这一组的实体。
+
+        i：group 对象下标；NOGROUP = 「无组」伪组（任何 group 之前的实体）；
+        None = 全部显示。
+        """
+        if i not in (None, NOGROUP) and (self.doc is None or not
+                                         (0 <= i < len(self.doc.objects))):
             return
         self.canvas.group_sel = i
         if i is None:
             self.lbl_group.setText("显示全部")
+            self.btn_all.setVisible(False)
+        elif i == NOGROUP:
+            n = sum(1 for k, _x, _y in self.canvas.spawn_places())
+            self.lbl_group.setText(f"只看 无组（开头没归组的实体，{n} 个）")
+            self.btn_all.setVisible(True)
+            self._place_btn_all()
         else:
             o = self.doc.objects[i]
             n = sum(1 for k, _x, _y in self.canvas.spawn_places())
             g = f"G{self.doc.group_no(i) + 1} " if o.cmd == "group" else ""
             self.lbl_group.setText(f"只看 {g}{o.group_label or o.cmd}"
                                    f"（{n} 个）")
+            self.btn_all.setVisible(True)
+            self._place_btn_all()
         self.refresh_objs()
         self.canvas.update()
 
@@ -2965,24 +3960,64 @@ class LevelPanel(QWidget):
         self.refresh_objs()          # z 越界警告只在实际位置模式标
         self.canvas.update()
 
+    def eventFilter(self, obj, ev):
+        """4.7 关卡源码框 hover 到红 / 黄底报错行时，用 tooltip 给出原因。"""
+        if obj is self.txt_objs.viewport() \
+                and ev.type() == QEvent.MouseMove:
+            self._show_obj_err_tip(ev.pos())
+        return super().eventFilter(obj, ev)
+
+    def _show_obj_err_tip(self, pos):
+        cur = self.txt_objs.cursorForPosition(pos)
+        tip = (getattr(self, "_obj_err_tips", None) or {}).get(
+            cur.blockNumber())
+        vp = self.txt_objs.viewport()
+        if tip:
+            QToolTip.showText(vp.mapToGlobal(pos), tip, vp)
+        else:
+            QToolTip.hideText()
+
     def keyPressEvent(self, e):
         if e.modifiers() & Qt.ControlModifier and e.key() == Qt.Key_R:
             self.toggle_layout()
             return
-        # Alt+←/→ 换组看，Alt+↑/↓ 逐个看生成对象。
-        # 右 Alt 在有些键盘布局（AltGr）下 Qt 会报成 Meta 或 Alt+Ctrl，
-        # 所以把 Meta 也算作 Alt，避免“只有左 Alt 好使”。
-        if e.modifiers() & (Qt.AltModifier | Qt.MetaModifier):
-            if e.key() == Qt.Key_Left:
-                self.step_group(-1)
-                return
-            if e.key() == Qt.Key_Right:
-                self.step_group(1)
-                return
-            if e.key() == Qt.Key_Up:
-                self.step_object(-1)
-                return
-            if e.key() == Qt.Key_Down:
+        # W 开关画墙模式（和「画墙」按钮等价；再按一次退出）
+        if e.key() == Qt.Key_W and not e.modifiers() & (
+                Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier):
+            self.btn_newwall.toggle()
+            return
+        # E 开关「画面框」模式（等价于点「画面框」按钮）
+        if e.key() == Qt.Key_E and not e.modifiers() & (
+                Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier):
+            self.btn_viewbox.toggle()
+            return
+        # Delete 按当前选中对象分派：墙 → 删除墙；生成点 → 删除生成点
+        if e.key() == Qt.Key_Delete and not e.modifiers() & (
+                Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier):
+            if self.canvas.wall_sel is not None:
+                self.del_wall()
+            elif self.canvas.sel is not None:
+                self.del_spawn()
+            return
+        # 4.9 方向键不再需要按住 Alt：只要选中了一个实体条目，直接按
+        # ←/→ 换组、↑/↓ 逐个看生成对象。焦点在文本 / 数值编辑控件里时
+        # 不抢（光标移动、调值优先）；Alt 仍兼容（按住也走同一套）。
+        if e.key() in (Qt.Key_Left, Qt.Key_Right,
+                       Qt.Key_Up, Qt.Key_Down) \
+                and not (e.modifiers() & Qt.ControlModifier) \
+                and self.canvas.sel is not None:
+            fw = QApplication.focusWidget()
+            if not isinstance(fw, (QTextEdit, QLineEdit, QSpinBox,
+                                   QComboBox, QTableWidget)):
+                if e.key() == Qt.Key_Left:
+                    self.step_group(-1)
+                    return
+                if e.key() == Qt.Key_Right:
+                    self.step_group(1)
+                    return
+                if e.key() == Qt.Key_Up:
+                    self.step_object(-1)
+                    return
                 self.step_object(1)
                 return
         if e.key() == Qt.Key_Escape:
@@ -2994,6 +4029,17 @@ class LevelPanel(QWidget):
                 return
         super().keyPressEvent(e)
 
+    def _hide_obj_forms(self):
+        """4.16-136 没有明确选中任何实体 / group / wall 时，右下角三块
+        属性控件全部隐藏。
+
+        以前即使 i 是 None 也会把 gb_obj 显示出来并填上一次的对象值，
+        用户没选东西却看到可编辑的表单，一改就误写回关卡文本。
+        """
+        self.gb_obj.setVisible(False)
+        self.gb_group.setVisible(False)
+        self.gb_wall.setVisible(False)
+
     def select_object(self, i, from_canvas=False, jump_editor=True):
         d = self.doc
         o = d.objects[i] if (d is not None and i is not None
@@ -3001,7 +4047,13 @@ class LevelPanel(QWidget):
         self.canvas.sel = i
         self.canvas.wall_sel = None           # 生成点和墙二选一
         self.gb_wall.setVisible(False)
-        if o is not None and o.cmd == "group":
+        if o is None:
+            # 没选中任何对象（含 i=None / 下标失效）：一块属性控件都不留
+            self._hide_obj_forms()
+            if not from_canvas:
+                self.canvas.update()
+            return
+        if o.cmd == "group":
             # group 用自己的参数表单（最小 / 最大实体数、at）
             self.gb_obj.setVisible(False)
             self.gb_group.setVisible(True)
@@ -3016,7 +4068,54 @@ class LevelPanel(QWidget):
         if not from_canvas:
             self.canvas.update()
 
-    # ---------------- 快捷键导航（Alt + 方向键） ----------------
+    # ---------------- 标签（group / wait / light …）选择 / 拖动 ----------------
+    def select_marker(self, i):
+        """4.10 点选非 group 标签：定位源码行并选中，不动属性表单。
+
+        wait / light / shadowopacity 这些没有自己的属性表单，走
+        select_object 会去填 spawn 的表单，所以单独给一个轻量选中。
+        """
+        d = self.doc
+        if d is None or not (0 <= i < len(d.objects)):
+            return
+        o = d.objects[i]
+        self.canvas.sel = i
+        self.canvas.wall_sel = None
+        self._hide_obj_forms()
+        try:
+            self.txt_objs.flash_line(o.line, focus=False)
+        except Exception:
+            pass
+        self.canvas.update()
+
+    def set_marker_at(self, i, at, flash=True):
+        """4.10 拖标签实时改 at：写回 doc → 源码框黄闪 + 数字更新。
+
+        只有整数 at 真的变了才刷新，避免每像素都重建文本 / 闪一次。
+        返回对象的新下标（_parse 后索引可能变）。
+        """
+        d = self.doc
+        if d is None or not (0 <= i < len(d.objects)):
+            return i
+        o = d.objects[i]
+        if o.at is None:
+            return i
+        v = max(0, int(round(at)))
+        if int(round(o.at)) == v:
+            return i
+        line = o.line
+        o2 = d.set_obj_prop(o, "at", [str(v)])
+        try:
+            ni = d.objects.index(o2)
+        except (ValueError, AttributeError):
+            ni = next((k for k, x in enumerate(d.objects)
+                       if x.line == line), i)
+        self.canvas.sel = ni
+        self.refresh_objs(flash=flash)
+        self.canvas.update()
+        return ni
+
+    # ---------------- 快捷键导航（方向键） ----------------
     def _group_idxs(self):
         """所有 group 对象的下标。"""
         d = self.doc
@@ -3024,26 +4123,71 @@ class LevelPanel(QWidget):
             return []
         return [i for i, o in enumerate(d.objects) if o.cmd == "group"]
 
+    def _group_list(self):
+        """可单独查看的组（按出现顺序）：开头有无组实体就先排「无组」伪组。"""
+        return ([NOGROUP] if self.canvas._ungrouped() else []) \
+            + self._group_idxs()
+
+    def _group_members(self, g):
+        """组 g 名下的 spawn 下标（g == NOGROUP 时取无组实体）。"""
+        if g == NOGROUP:
+            return self.canvas._ungrouped()
+        return [i for i in self.doc.group_members(g)
+                if self.doc.objects[i].cmd == "spawn"]
+
+    def _group_label_of(self, g):
+        return "无组" if g == NOGROUP else self.doc.objects[g].group_label
+
     def step_group(self, delta):
-        """Alt+← / Alt+→：只看上一组 / 下一组（当前没选组就跳到第一组）。"""
-        gs = self._group_idxs()
-        if not gs:
+        """Alt+← / Alt+→：只看上一组 / 下一组（含开头的「无组」伪组）。"""
+        groups = self._group_list()
+        if not groups:
             self.status_tip("这个关卡里没有 group")
             return
         cur = self.canvas._gs()
-        if cur is None or cur not in gs:
-            i = gs[0]
+        if cur is None or cur not in groups:
+            i = groups[0]
         else:
-            k = min(max(gs.index(cur) + delta, 0), len(gs) - 1)
-            i = gs[k]
+            k = min(max(groups.index(cur) + delta, 0), len(groups) - 1)
+            i = groups[k]
         self.select_group(i)
-        self.status_tip(f"只看 {self.doc.objects[i].group_label}"
-                        f"（第 {gs.index(i) + 1}/{len(gs)} 组）")
+        # 顺手选中这个组的第一个实体：右上角源码框跟着跳到那一行；
+        # 空组没有实体可选，就选中 group 标记本身。
+        mem = self._group_members(i)
+        pick = mem[0] if mem else (None if i == NOGROUP else i)
+        if pick is not None:
+            self.select_object(pick)
+            self.focus_object(pick)
+        self.status_tip(f"只看 {self._group_label_of(i)}"
+                        f"（第 {groups.index(i) + 1}/{len(groups)} 组）")
 
     def step_object(self, delta):
-        """Alt+↑ / Alt+↓：看前一个 / 后一个生成对象（没选中就看第一个）。"""
+        """Alt+↑ / Alt+↓：看前一个 / 后一个生成对象（没选中就看第一个）。
+
+        组过滤生效时只在这一组里走；越过组尾（Alt+↓）跨到下一组、越过组头
+        （Alt+↑）跨到上一组。没过滤组就全局逐个看。
+        """
         d = self.doc
         if d is None:
+            return
+        g = self.canvas._gs()
+        if g is not None:
+            mem = self._group_members(g)
+            cur = self.canvas.sel
+            if cur in mem:
+                k = mem.index(cur) + delta
+                if 0 <= k < len(mem):            # 组内正常走
+                    self.select_object(mem[k])
+                    self.focus_object(mem[k])
+                    return
+                self._step_group_edge(delta)     # 越过组边界 → 跨组
+                return
+            if mem:                              # 选的不在这组：先落在组内
+                pick = mem[0] if delta > 0 else mem[-1]
+                self.select_object(pick)
+                self.focus_object(pick)
+                return
+            self._step_group_edge(delta)         # 空组：直接跨组
             return
         idxs = [i for i, o in enumerate(d.objects) if o.cmd == "spawn"]
         if not idxs:
@@ -3057,12 +4201,27 @@ class LevelPanel(QWidget):
         self.select_object(i)             # 选中（编辑器同步跳行）
         self.focus_object(i)              # 画布也定位过去
 
-    def reorder_sel(self, delta):
-        i = self.canvas.sel
-        if i is None:
-            self.status_tip("先选一个生成点（画布上点，或编辑器里把光标放到它那一行）")
+    def _step_group_edge(self, delta):
+        """组内走到头了：跨到相邻组，选它第一个（↓）/ 最后一个（↑）实体。"""
+        groups = self._group_list()
+        if not groups:
             return
-        self.reorder_object(i, delta)
+        cur = self.canvas._gs()
+        if cur in groups:
+            k = groups.index(cur) + delta
+            if not (0 <= k < len(groups)):
+                return                           # 已经在边界组了，不动
+            g = groups[k]
+        else:
+            g = groups[0] if delta > 0 else groups[-1]
+        self.select_group(g)
+        mem = self._group_members(g)
+        if mem:
+            pick = mem[0] if delta > 0 else mem[-1]
+            self.select_object(pick)
+            self.focus_object(pick)
+        elif g != NOGROUP:
+            self.select_object(g)                # 空组：选中 group 标记本身
 
     def reorder_object(self, i, steps):
         """把生成点 i 在**同一个 group 内**挪 steps 位（正 = 更晚生成）。"""
@@ -3076,17 +4235,33 @@ class LevelPanel(QWidget):
                 break
             i = ni
         self.canvas.sel = i
-        self.refresh_objs()
+        self.refresh_objs(flash=True)
         self.canvas.update()
         self.status_tip(f"已挪到组内第 {self.canvas._col_order_of(i) + 1} 位"
                         "（#n 就是生成顺序）")
         return i
+
+    def _toggle_para(self, on):
+        self.canvas.para_follow = bool(on)
+        self.canvas.update()
 
     def toggle_viewbox(self, on):
         self.canvas.show_viewbox = bool(on)
         self.canvas.update()
 
     # ---------------- 墙（wall）编辑 ----------------
+    def wall_text_sync(self, idx=None, flash=True):
+        """画墙 / 改墙之后：把 doc 倒回右上角关卡文本，并跳到那一行。
+
+        墙的参数改的是 doc 里的那一行，这里顺手让文本跟着变（带改动
+        行闪光），光标跳到 wall 所在行——改哪儿一眼就能对上。
+        """
+        self.refresh_objs(flash=flash)
+        if idx is None:
+            idx = self.canvas.wall_sel
+        if idx is not None:
+            self.txt_objs.flash_line(idx, focus=False)
+
     def wall_args(self, idx):
         """按行号取 wall 的参数（行号就是身份，改写不挪位置）。"""
         d = self.doc
@@ -3106,14 +4281,18 @@ class LevelPanel(QWidget):
         self.canvas.wall_sel = idx
         self.gb_wall.setVisible(idx is not None)
         if idx is None:
-            # 取消选墙：回到对象（或 group）的表单
+            # 取消选墙：只有确实还选中着对象 / group 才恢复对应表单；
+            # 什么都没选就全部隐藏（4.16-136）
             d = self.doc
             i = self.canvas.sel
             o = d.objects[i] if (d is not None and i is not None
                                  and 0 <= i < len(d.objects)) else None
-            is_g = o is not None and o.cmd == "group"
-            self.gb_obj.setVisible(not is_g)
-            self.gb_group.setVisible(is_g)
+            if o is None:
+                self._hide_obj_forms()
+            else:
+                is_g = o.cmd == "group"
+                self.gb_obj.setVisible(not is_g)
+                self.gb_group.setVisible(is_g)
         else:
             self.gb_obj.setVisible(False)     # 编辑墙的时候不显示对象属性
             self.gb_group.setVisible(False)
@@ -3153,10 +4332,14 @@ class LevelPanel(QWidget):
         new = [str(self._wsp[k].value())
                for k in ("x", "z", "ul", "ll", "ur", "lr", "dep",
                          "alt", "type")]
-        new = new[:len(a)] if len(a) <= 9 else new + [str(x) for x in a[9:]]
+        # 始终写满 9 个参数：旧关卡 / 老代码建的墙常常只写到 dep（7 个），
+        # 若按 len(a) 截断，表单里调 alt(height) / type 根本写不回文本，
+        # 看起来就是「改了没效果」。第 9 个以后的额外参数原样保留。
+        new = new + [str(x) for x in a[9:]]
         self._snapshot()
         self.doc.set_line_args(idx, "wall", new)
         self.refresh_props()
+        self.wall_text_sync(idx)
         self.canvas.update()
 
     def drag_wall_handle(self, idx, hid, cur, start, orig):
@@ -3215,10 +4398,15 @@ class LevelPanel(QWidget):
         x = int(min(x0, x1))
         z = int(max(z0, z1))              # 底边 = 矩形的下边
         self._snapshot()
+        # 至少写到 alt(height)，默认 0；顺手把 type 也写上（默认 0），
+        # 这样表单里的 height / type 以后都能直接改并写回，不会因为
+        # 参数个数不够被截断。
         idx = d.add_terrain("wall", [str(x), str(z), "0", "0",
-                                     str(w), str(w), str(dep)])
+                                     str(w), str(w), str(dep),
+                                     "0", "0"])
         self.refresh_props()
         self.select_wall(idx)
+        self.wall_text_sync(idx)
         self.status_tip("已新建一道墙 x%d z%d 宽%d 深%d —— 拖角改形状，"
                         "拖底边中点整体移动" % (x, z, w, dep))
 
@@ -3228,6 +4416,7 @@ class LevelPanel(QWidget):
         a = self.wall_args(idx)
         if d is None or a is None:
             return
+        keep_line = idx          # 删完跳到原地（那一行没了，就贴着它）
         r = QMessageBox.question(self, "删除墙",
                                  "删除这道墙？\nwall " + " ".join(a))
         if r != QMessageBox.Yes:
@@ -3236,6 +4425,7 @@ class LevelPanel(QWidget):
         d.del_line(idx)
         self.select_wall(None)
         self.refresh_props()
+        self.wall_text_sync(keep_line)
         self.canvas.update()
 
     def focus_object(self, i, force=False):
@@ -3258,8 +4448,6 @@ class LevelPanel(QWidget):
             return
         if force or self.canvas.mode == "screen":
             self.canvas.mode = "screen"
-            self.btn_scr.setChecked(True)
-            self.btn_map.setChecked(False)
             self.canvas.zoom = max(self.canvas.zoom, 0.5)
             self.canvas.scroll_x = max(0.0, (o.at or o.abs_x or 0) - 80)
             self.canvas.scroll_z = -10.0
@@ -3290,16 +4478,9 @@ class LevelPanel(QWidget):
             if mem:
                 c._focus_col_cell(mem[0])
                 return
-            _sd, vert = d.scroll_dir()
-            if vert:
-                try:
-                    k = c._side_markers().index(i)
-                except ValueError:
-                    return
-                c.row_scroll = max(0.0, c._col_top() + k * 22 - 40)
-                c._clamp_row_scroll()
-            else:
-                self._scroll_to_at(o.at or 0)
+            # 4.16-137 纵向卷轴的标记 / 列表行都按 at 定位，空组也直接
+            # 滚到它的 at，不再靠「侧边栏按文件顺序」算 row_scroll。
+            self._scroll_to_at(o.at or 0)
             c.update()
             return
         self._scroll_to_at(o.at or 0)
@@ -3308,6 +4489,13 @@ class LevelPanel(QWidget):
     def _scroll_to_at(self, at):
         c = self.canvas
         vw = c.view_w()
+        # 4.16-137 纵向卷轴的 col 模式也改成按 at 排布，一律滚 scroll_z
+        if c.doc is not None and c.doc.scroll_dir()[1]:
+            # 纵向卷轴：at 在**纵轴**上，滚的是 scroll_z
+            vh = c.view_h()
+            if not (c.scroll_z + 24 <= at <= c.scroll_z + vh - 24):
+                c.scroll_z = max(0.0, at - vh * 0.35)
+            return
         if not (c.scroll_x + 24 <= at <= c.scroll_x + vw - 24):
             c.scroll_x = max(0.0, at - vw * 0.35)
 
@@ -3395,6 +4583,10 @@ class LevelPanel(QWidget):
             if o.script:
                 info.append("带 @script 脚本块（不在这里编辑）")
             for cmd, raw in sorted(self._clamped.items()):
+                # 4.7 aggression 常被写成 999999… 当哨兵值，超范围提示太吵，
+                # 按用户要求不显示；其它字段照旧提示。
+                if cmd == "aggression":
+                    continue
                 info.append(f"⚠ {raw}：超出数值框范围，表单不会改写它"
                             "（要改请直接改文本）")
             for cmd, (_, a) in sorted(o.props.items()):
@@ -3462,7 +4654,7 @@ class LevelPanel(QWidget):
         if 0 <= i < len(d.objects):
             d.set_obj_prop(d.objects[i], "at", [str(self.sp_gat.value())])
         self.refresh_props()
-        self.refresh_objs()
+        self.refresh_objs(flash=True)
         self.canvas.update()
 
     # ---- 简单的“回写时不触发”保护 ----
@@ -3511,7 +4703,7 @@ class LevelPanel(QWidget):
         o = self._text_prop(o, "weapon", self.ed_weapon)
         self.canvas.sel = d.objects.index(o) if o in d.objects else i
         self.canvas.update()
-        self.refresh_objs()
+        self.refresh_objs(flash=True)
 
     def _toggle_prop(self, o, cmd, ck, sp=None, on="1", off="0"):
         """返回（可能重新定位过的）对象，方便连续多次编辑。"""
@@ -3550,7 +4742,7 @@ class LevelPanel(QWidget):
         d.set_obj_prop(o, "coords", [str(int(round(x))), str(int(round(z))),
                                      str(int(o.coords[2]))])
         self.fill_form(i)
-        self.refresh_objs()
+        self.refresh_objs(flash=True)
 
     def add_spawn(self):
         d = self.doc
@@ -3559,7 +4751,8 @@ class LevelPanel(QWidget):
         names = []
         b = self.bor
         if b is not None:
-            names = sorted({(n or "") for n, _, _ in b.entities if n})
+            names = sorted({(n or "") for n, _, _ in b.entities if n},
+                      key=bl.ci_key)
         if names:
             name, ok = QInputDialog.getItem(self, "新增生成点",
                                             "选一个实体：", names, 0, False)
@@ -3573,7 +4766,7 @@ class LevelPanel(QWidget):
         scroll = int(self.canvas.scroll_x + self.canvas.view_w() * 0.4)
         o = d.add_spawn(name, coords=(160.0, float(self._mid_z()), 0.0),
                         at=scroll)
-        self.refresh_objs()
+        self.refresh_objs(flash=True)
         if o is not None:
             i = d.objects.index(o)
             self.select_object(i)
@@ -3613,7 +4806,7 @@ class LevelPanel(QWidget):
                                [str(int(o.coords[0])), str(nz),
                                 str(int(o.coords[2]))])
             n += 1
-        self.refresh_objs()
+        self.refresh_objs(flash=True)
         self.canvas.update()
         if n:
             self.status_tip(f"已把 {n} 个生成点的 z 夹回 "
@@ -3638,7 +4831,7 @@ class LevelPanel(QWidget):
         self._snapshot()
         d.delete_object(o)
         self.canvas.sel = None
-        self.refresh_objs()
+        self.refresh_objs(flash=True)
         self.canvas.update()
 
     # ---------------- 中键 / 右键菜单动作 ----------------
@@ -3647,7 +4840,8 @@ class LevelPanel(QWidget):
         b = self.bor
         if b is None:
             return []
-        return sorted({(n or "") for n, _, _ in b.entities if n})
+        return sorted({(n or "") for n, _, _ in b.entities if n},
+                      key=bl.ci_key)
 
     def add_marker(self, cmd, args, at):
         """中键菜单：在 at 处插一条 wait / group。"""
@@ -3656,7 +4850,7 @@ class LevelPanel(QWidget):
             return
         self._snapshot()
         k = d.add_marker(cmd, args, at)
-        self.refresh_objs()
+        self.refresh_objs(flash=True)
         self.refresh_props()
         self.canvas.update()
         if k is not None:
@@ -3705,7 +4899,7 @@ class LevelPanel(QWidget):
                                 str(int(o.coords[1])),
                                 str(int(o.coords[2]))])
             k = d.objects.index(o)
-        self.refresh_objs()
+        self.refresh_objs(flash=True)
         self.select_object(k)
         self.status_tip("已复制一份（x 错开 16 像素，归同一个组管）")
 
@@ -3729,7 +4923,7 @@ class LevelPanel(QWidget):
         bl.write_line(d.lines[o.line], "spawn",
                       [str(name).strip()] + o.args[1:])
         d._parse()
-        self.refresh_objs()
+        self.refresh_objs(flash=True)
         self.canvas.update()
         self.status_tip(f"已把 {o.name} 换成 {name}")
 
@@ -3774,7 +4968,7 @@ class LevelPanel(QWidget):
         at = d.objects[g].at or 0
         k = d.add_spawn_to_group(g, name.strip(),
                                  (160.0, float(self._mid_z()), 0.0), at)
-        self.refresh_objs()
+        self.refresh_objs(flash=True)
         self.canvas.update()
         if k is not None:
             self.select_object(k)
@@ -3798,25 +4992,42 @@ class LevelPanel(QWidget):
         self._snapshot()
         d.clear_group(g)
         self.canvas.sel = None
-        self.refresh_objs()
+        self.refresh_objs(flash=True)
         self.canvas.update()
         self.status_tip(f"已清空 {n} 个实体")
 
     # ---------------- 视图 / 保存 ----------------
-    def set_mode(self, mode):
-        self.canvas.mode = mode
-        self.btn_map.setChecked(mode == "map")
-        self.btn_scr.setChecked(mode == "screen")
-        if mode == "map":
-            self.canvas_fit()
-        else:
-            self.canvas.update()
-
     def canvas_fit(self):
         self.canvas.mode = "map"
-        self.btn_map.setChecked(True)
-        self.btn_scr.setChecked(False)
         self.canvas.fit(for_col=(self.canvas.layout == "col"))
+
+    def restore_view(self):
+        """4.5「恢复显示」。
+
+        普通模式：整条关卡缩到刚好铺满画布（沿用 canvas_fit）。
+        画面框模式：不是简单 fit —— 把画面框框选的那**一屏**尽量放大到
+        完整显示，并把框摆到画布正中心（上下、左右都居中）。框在关卡里
+        的位置不变，只改 zoom 与 scroll：
+
+            sx(vx) = (vx - scroll_x) * zoom = (W - vw*zoom) / 2
+        """
+        c = self.canvas
+        if not c.show_viewbox or c.doc is None:
+            self.canvas_fit()
+            return
+        vx, vz = c.vb_value()
+        W, H = float(c.width()), float(c.height())
+        vw, vh = float(c.vw()), float(c.vh())
+        if vw <= 0 or vh <= 0 or W <= 24 or H <= 24:
+            self.canvas_fit()
+            return
+        # 留 16px 边距，取能完整显示整块画面的最大缩放
+        z = min((W - 16.0) / vw, (H - 16.0) / vh)
+        c.zoom = max(0.02, min(4.0, z))
+        c.scroll_x = vx - (W - vw * c.zoom) / (2.0 * c.zoom)
+        c.scroll_z = vz - (H - vh * c.zoom) / (2.0 * c.zoom)
+        c.mode = "map"
+        c.update()
 
     def zoom_by(self, k):
         self.canvas.zoom = min(4.0, max(0.02, self.canvas.zoom * k))
@@ -3826,18 +5037,16 @@ class LevelPanel(QWidget):
         if self._loading:
             return
         self.canvas.mode = "screen"
-        self.btn_scr.setChecked(True)
-        self.btn_map.setChecked(False)
         self.canvas.scroll_x = float(v)
         self.canvas.update()
 
     def sync_scroll(self):
-        """画布平移后把滚动位置回写到工具栏（不再反过来触发滚动）。"""
-        q = self._quiet()
-        with q:
-            v = int(max(0, self.canvas.scroll_x))
-            if v != self.sp_scroll.value():
-                self.sp_scroll.setValue(v)
+        """4.5 「滚动位置」gauge 已删除：画布自己记 scroll_x / scroll_z。
+
+        保留方法是因为画布平移、滚轮、拖画面框都会回调它；这里无需再
+        把位置回写到任何控件，直接返回即可。
+        """
+        return
 
     def save_level(self):
         self._sync_obj_text(push=False)   # 敲完还没换行的字也要存进去
@@ -3854,4 +5063,82 @@ class LevelPanel(QWidget):
             QMessageBox.warning(self, "保存失败", str(ex))
             return
         self._remember()
-        QMessageBox.information(self, "保存完成", "已写回关卡 TXT。")
+        # #141 写回成功不再弹窗，状态栏给一句就够
+        self.status_tip("已写回关卡 TXT。")
+
+    def save_hotkey(self):
+        """Ctrl+S：直接把当前这一关写回磁盘（不再问一遍）。
+
+        存的是右边正在编辑的**关卡 TXT**；左侧关卡顺序表（levels.txt）
+        的改动走「保存列表」按钮，两者分开存。
+        """
+        self._sync_obj_text(push=False)
+        d = self.doc
+        if d is None:
+            self.status_tip("还没载入关卡，没有可写回的 TXT")
+            return
+        if not self._dirty():
+            self.status_tip(
+                f"{os.path.basename(d.path)} 没有改动，不用存")
+            return
+        try:
+            d.save()
+        except Exception as ex:
+            QMessageBox.warning(self, "保存失败", str(ex))
+            return
+        self._remember()
+        self.status_tip(f"已写回 {os.path.basename(d.path)}")
+
+    def save_levels_txt(self):
+        """把左侧关卡列表（levels.txt）的改动写回磁盘。"""
+        if self.levels is None:
+            self.status_tip("还没载入 levels.txt")
+            return
+        try:
+            cur = self.levels.to_text()
+        except Exception:
+            cur = None
+        if getattr(self, "_levels_saved", None) == cur:
+            self.status_tip("关卡列表没有改动")
+            return
+        r = QMessageBox.question(
+            self, "保存关卡列表",
+            f"把关卡顺序表写回：\n{self.levels.path}\n\n是否继续？")
+        if r != QMessageBox.Yes:
+            return
+        try:
+            self.levels.save()
+        except Exception as ex:
+            QMessageBox.warning(self, "保存失败", str(ex))
+            return
+        self._levels_saved = self.levels.to_text()
+        self._refresh_levels_btn()
+        self.status_tip("已写回 levels.txt（关卡列表）")
+
+    def _refresh_levels_btn(self):
+        """列表有改动时给「保存列表」纯图标按钮加个红框提醒。
+
+        4.4 起这是纯图标按钮，不能再往按钮上写「保存列表 *」文字。
+        """
+        b = getattr(self, "btn_save_lv", None)
+        if b is None:
+            return
+        try:
+            dirty = (self.levels is not None
+                     and self.levels.to_text()
+                     != getattr(self, "_levels_saved", None))
+        except Exception:
+            dirty = False
+        b.setToolTip(
+            "保存列表：把 levels.txt 的改动写回磁盘"
+            + ("\n● 有未保存改动" if dirty else ""))
+        qss = ("QPushButton{border:none;background:transparent;"
+               "border-radius:4px;padding:2px;}"
+               "QPushButton:hover{background:#e8edf3;}"
+               "QPushButton:pressed{background:#dbe2ec;}")
+        if dirty:
+            qss += "QPushButton{border:1px solid #c0392b;}"
+        b.setStyleSheet(qss)
+        b.setProperty("dirty", bool(dirty))
+        b.style().unpolish(b)
+        b.style().polish(b)
