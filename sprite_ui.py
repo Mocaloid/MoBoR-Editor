@@ -6,9 +6,9 @@
 import math
 import os
 
-from PyQt5.QtCore import (QMimeData, QPointF, QRect, QRectF, QSizeF,
+from PyQt5.QtCore import (QMimeData, QPointF, QRect, QRectF, QSize, QSizeF,
                       QTimer, QUrl, Qt)
-from PyQt5.QtGui import (QBrush, QColor, QCursor, QDrag, QIntValidator, QKeySequence, QPainter, QPen, QPixmap, QPolygonF)
+from PyQt5.QtGui import (QBrush, QColor, QCursor, QDrag, QIcon, QIntValidator, QKeySequence, QPainter, QPen, QPixmap, QPolygonF)
 from PyQt5.QtWidgets import (QAbstractItemView, QButtonGroup, QDialog, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu, QPushButton, QScrollBar, QShortcut, QSlider, QSpinBox, QStyle, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
 # 本项目的其它模块
@@ -901,7 +901,8 @@ class TimelineWidget(QWidget):
         if md.hasFormat(MIME):
             self.mw.move_frames(set(self.mw.selection), ti, idx)
         else:
-            paths = sorted(p for p in self._urls(md) if iu.is_image(p))
+            paths = sorted((p for p in self._urls(md) if iu.is_image(p)),
+                       key=lambda p: (p or "").lower())
             if paths:
                 self.mw.import_images(paths, ti, idx)
         e.acceptProposedAction()
@@ -1227,7 +1228,7 @@ class ProjectPanel(QWidget):
         v.addWidget(btn_new)
         v.addWidget(btn_import)
         v.addWidget(btn_open)
-        v.addWidget(QLabel("文件夹列表（可拖拽 / Ctrl+A 全选 / 右键关闭文件夹）:"))
+        v.addWidget(QLabel("文件夹列表"))
 
         self.tree = FolderTree(self)
         v.addWidget(self.tree, 1)
@@ -1483,6 +1484,7 @@ class ToolPanel(QWidget):
         v.addLayout(prow)
 
         trow = QHBoxLayout()
+        trow.setSpacing(6)
         trow.addWidget(QLabel("工具:"))
         self.btn_mouse = QPushButton("🖱")
         self.btn_pencil = QPushButton("✏️")
@@ -1490,18 +1492,34 @@ class ToolPanel(QWidget):
         self.btn_pencil.setToolTip("铅笔工具：用选中的色块在帧上涂画 (Alt+C)")
         for b in (self.btn_mouse, self.btn_pencil):
             b.setCheckable(True)
-            b.setFixedWidth(40)
+            b.setFixedWidth(36)
         self.btn_mouse.setChecked(True)
         self.btn_mouse.clicked.connect(lambda: mw.set_pencil_mode(False))
         self.btn_pencil.clicked.connect(lambda: mw.set_pencil_mode(True))
         trow.addWidget(self.btn_mouse)
         trow.addWidget(self.btn_pencil)
+        trow.addSpacing(4)
+        # 笔刷大小：工具条很窄，这里不放文字标签，靠 tooltip 和状态栏说明
+        self.spin_brush = QSpinBox()
+        self.spin_brush.setRange(1, 64)
+        self.spin_brush.setAlignment(Qt.AlignCenter)
+        self.spin_brush.setFixedWidth(54)
+        self.spin_brush.setToolTip(
+            "铅笔笔刷大小（方形，1 = 单像素，最大 64×64 px）。\n"
+            "调大之后一次能涂一片，拖动时按直线连笔，不会留下断点。")
+        self.spin_brush.setValue(getattr(mw, "pencil_size", 1) or 1)
+        self.spin_brush.valueChanged.connect(mw.set_pencil_size)
+        trow.addWidget(self.spin_brush)
         trow.addStretch(1)
         v.addLayout(trow)
 
         self.lbl_info = QLabel("")
         v.addWidget(self.lbl_info)
-        btn_merge = QPushButton("合并色表")
+        btn_merge = QPushButton("合并色表…")
+        btn_merge.setToolTip(
+            "把选中帧用到的几个色表合成一个（第 0 格是所有图共用的透明色）\n"
+            "弹出的对话框里可以挑用哪些颜色、最多用几色；哪个像素都只在\n"
+            "勾选的颜色里找最近的一个，不会凭空造色")
         btn_merge.clicked.connect(mw.merge_palettes)
         v.addWidget(btn_merge)
         btn_export = QPushButton("导出选中帧为索引图…")
@@ -1551,6 +1569,9 @@ class ToolPanel(QWidget):
             b.blockSignals(True)
             b.setChecked(st)
             b.blockSignals(False)
+        self.spin_brush.blockSignals(True)
+        self.spin_brush.setValue(getattr(self.mw, "pencil_size", 1) or 1)
+        self.spin_brush.blockSignals(False)
 
 
 
@@ -1718,3 +1739,188 @@ class PaletteAssignDialog(QDialog):
 
     def use_all(self):
         self._apply(list(self.remaining))
+
+
+class MergePaletteDialog(QDialog):
+    """合并色表之前，“用哪些颜色”这一步。
+
+    默认状态就是**自动合并**：候选颜色全勾上、上限 256，直接回车等于原来的
+    一键合并。想自己控制就勾掉不要的颜色、或者把上限调小 —— 合并时每个像素
+    只会从**勾选的那些颜色**里挑最近的一个，不会凭空造色。
+
+    第 0 格固定是透明色（所有图共用同一个透明索引），取消不掉。
+    """
+
+    ICON = 18
+
+    def __init__(self, parent, colors, weights=None, tidx_color=None,
+                 limit=256):
+        super().__init__(parent)
+        self.setWindowTitle("合并色表")
+        self.colors = [tuple(c) for c in colors]
+        self.weights = list(weights or [0] * len(self.colors))
+        while len(self.weights) < len(self.colors):
+            self.weights.append(0)
+        self.tidx_color = tuple(tidx_color) if tidx_color else (0, 0, 0)
+        self._loading = True
+        v = QVBoxLayout(self)
+        v.setSpacing(8)
+
+        self.lbl_top = QLabel(
+            f"选中的帧一共用到 {max(0, len(self.colors) - 1)} 种颜色"
+            f"（第 0 格是透明色，固定保留）。\n"
+            f"勾掉不要的，合并时每个像素只在剩下的颜色里找最近的一个。")
+        self.lbl_top.setWordWrap(True)
+        v.addWidget(self.lbl_top)
+
+        row = QHBoxLayout()
+        row.addWidget(QLabel("最多用"))
+        self.spin = QSpinBox()
+        self.spin.setRange(2, 256)
+        self.spin.setValue(max(2, min(256, limit if limit else len(colors))))
+        self.spin.setToolTip("合并后的颜色数上限（含透明色）。"
+                             "勾选数超过它时，按使用次数砍掉用得最少的。")
+        self.spin.valueChanged.connect(self._update_info)
+        row.addWidget(self.spin)
+        row.addWidget(QLabel("色"))
+        self.lbl_count = QLabel("")
+        row.addWidget(self.lbl_count, 1)
+        v.addLayout(row)
+
+        self.list = QListWidget()
+        self.list.setViewMode(QListWidget.IconMode)
+        self.list.setIconSize(QSize(self.ICON, self.ICON))
+        self.list.setGridSize(QSize(self.ICON + 10, self.ICON + 10))
+        self.list.setResizeMode(QListWidget.Adjust)
+        self.list.setMovement(QListWidget.Static)
+        self.list.setSelectionMode(QListWidget.NoSelection)
+        self.list.setUniformItemSizes(True)
+        self.list.setMinimumHeight(190)
+        self.list.itemChanged.connect(self._on_item_changed)
+        for i, c in enumerate(self.colors):
+            it = QListWidgetItem()
+            it.setIcon(self._swatch(c))
+            it.setFlags(Qt.ItemIsEnabled | Qt.ItemIsUserCheckable)
+            it.setCheckState(Qt.Checked)
+            w = self.weights[i] if i < len(self.weights) else 0
+            if i == 0:
+                it.setToolTip(f"透明色 #{c[0]},{c[1]},{c[2]}\n"
+                              "固定占第 0 格：合并后所有图共用它，取消不了")
+            else:
+                it.setToolTip(f"#{c[0]},{c[1]},{c[2]}\n用到的像素：{w:,}")
+            self.list.addItem(it)
+        v.addWidget(self.list, 1)
+
+        brow = QHBoxLayout()
+        b_all = QPushButton("全选")
+        b_none = QPushButton("全不选")
+        b_inv = QPushButton("反选")
+        b_top = QPushButton("只留常用的 N 色")
+        b_top.setToolTip("按像素使用次数排序，只勾选前 N 个（N = 上面的上限）")
+        b_all.clicked.connect(lambda: self._set_all(True))
+        b_none.clicked.connect(lambda: self._set_all(False))
+        b_inv.clicked.connect(self._invert)
+        b_top.clicked.connect(self._keep_top)
+        for b in (b_all, b_none, b_inv, b_top):
+            brow.addWidget(b)
+        v.addLayout(brow)
+
+        erow = QHBoxLayout()
+        erow.addStretch(1)
+        b_cancel = QPushButton("取消")
+        b_ok = QPushButton("合并")
+        b_ok.setDefault(True)
+        b_cancel.clicked.connect(self.reject)
+        b_ok.clicked.connect(self.accept)
+        erow.addWidget(b_cancel)
+        erow.addWidget(b_ok)
+        v.addLayout(erow)
+
+        self._loading = False
+        self._update_info()
+        self.resize(430, 440)
+
+    # ---- 小工具 ----
+    def _swatch(self, c):
+        pm = QPixmap(self.ICON, self.ICON)
+        pm.fill(QColor(*c))
+        qp = QPainter(pm)
+        qp.setPen(QPen(QColor(26, 28, 32), 1))
+        qp.drawRect(0, 0, self.ICON - 1, self.ICON - 1)
+        qp.end()
+        return QIcon(pm)
+
+    def _set_item(self, i, on):
+        it = self.list.item(i)
+        if it is None:
+            return
+        it.setCheckState(Qt.Checked if on else Qt.Unchecked)
+
+    def _set_all(self, on):
+        self._loading = True
+        for i in range(len(self.colors)):
+            self._set_item(i, True if i == 0 else on)
+        self._loading = False
+        self._update_info()
+
+    def _invert(self):
+        self._loading = True
+        for i in range(1, len(self.colors)):
+            it = self.list.item(i)
+            self._set_item(i, it.checkState() != Qt.Checked)
+        self._loading = False
+        self._update_info()
+
+    def _keep_top(self):
+        n = max(0, self.spin.value() - 1)
+        order = sorted(range(1, len(self.colors)),
+                       key=lambda i: (-self.weights[i], i))
+        keep = set(order[:n])
+        self._loading = True
+        for i in range(1, len(self.colors)):
+            self._set_item(i, i in keep)
+        self._loading = False
+        self._update_info()
+
+    def _on_item_changed(self, it):
+        if self._loading:
+            return
+        # 第 0 格（透明色）不许取消
+        if self.list.row(it) == 0 and it.checkState() != Qt.Checked:
+            self._loading = True
+            it.setCheckState(Qt.Checked)
+            self._loading = False
+        self._update_info()
+
+    def checked_indices(self):
+        out = []
+        for i in range(len(self.colors)):
+            it = self.list.item(i)
+            if it is not None and it.checkState() == Qt.Checked:
+                out.append(i)
+        if 0 not in out:
+            out.insert(0, 0)
+        return out
+
+    def _effective(self):
+        """真正会用到的颜色索引（按数量上限砍过之后）。"""
+        keep = set(self.checked_indices())
+        keep.add(0)
+        limit = self.spin.value()
+        if len(keep) > limit:
+            rest = sorted((i for i in keep if i != 0),
+                          key=lambda i: (-self.weights[i], i))
+            keep = {0} | set(rest[:max(0, limit - 1)])
+        return [i for i in range(len(self.colors)) if i in keep]
+
+    def _update_info(self, *_a):
+        n_checked = len(self.checked_indices())
+        n_eff = len(self._effective())
+        txt = f"勾选 {n_checked} 种"
+        if n_eff < n_checked:
+            txt += f"，超过上限只留 {n_eff} 种（按使用次数）"
+        self.lbl_count.setText(txt)
+
+    def result_colors(self):
+        """确定后真正要用的颜色（第 0 个一定是透明色）。"""
+        return [self.colors[i] for i in self._effective()]
