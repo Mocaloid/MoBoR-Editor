@@ -183,22 +183,112 @@ def quantize_to_indexed(im):
     return rgba.convert("RGB").quantize(colors=256)
 
 
+def index_to_rgba(im, tidx=None):
+    """P 图 → RGBA，把**索引**等于 tidx 的像素打成全透明。
+
+    为什么不直接 convert("RGBA")：那要靠图里的 info["transparency"]，
+    而很多素材根本没写这个元数据（或者写在别的索引上）。合并色表时
+    “透明色被换成别的颜色”就是从这里来的——透明格被当成不透明像素，
+    于是就近映射到了某个真颜色上。
+    """
+    rgba = im.convert("RGB").convert("RGBA")
+    if tidx is None or im.mode != "P":
+        return rgba
+    alpha = Image.new("L", im.size, 255)
+    alpha.putdata([0 if v == tidx else 255 for v in im.getdata()])
+    rgba.putalpha(alpha)
+    return rgba
+
+
+def _flat_palette(colors, pad=256):
+    """[(r,g,b)…] → 768 字节扁平色表（不够的用黑补齐，PIL 要求 256 项）。"""
+    flat = []
+    for c in colors:
+        r, g, b = c[:3]
+        flat += [int(r), int(g), int(b)]
+    n = len(colors)
+    if n < pad:
+        flat += [0, 0, 0] * (pad - n)
+    return flat[:pad * 3]
+
+
+def _nearest_index(rgb, colors, allowed):
+    """在 allowed 这些索引里找与 rgb 最接近的一格（平方欧氏距离）。"""
+    r, g, b = rgb[0], rgb[1], rgb[2]
+    best = allowed[0]
+    bd = 1 << 62
+    for i in allowed:
+        c = colors[i]
+        d = (c[0] - r) ** 2 + (c[1] - g) ** 2 + (c[2] - b) ** 2
+        if d < bd:
+            bd, best = d, i
+            if not d:                       # 完全相同，不用再找
+                break
+    return best
+
+
+def _apply_index_map(im, mapping):
+    """P 图按 {旧索引: 新索引} 改索引（只改这几格，其余原样）。"""
+    if not mapping:
+        return im
+    table = list(range(256))
+    for a, b in mapping.items():
+        if 0 <= a < 256 and 0 <= b < 256:
+            table[a] = b
+    return im.point(table)
+
+
+def remap_to_palette(im, colors, transparent_index=None, alpha_threshold=128):
+    """任意图 → 索引图：每个像素就近取色；透明像素统一落在 transparent_index。
+
+    和老的 map_to_palette 的关键区别（也就是“合并色表把透明色换掉”的病根）：
+      · **不透明像素不许占用 transparent_index 那一格**。做法是量化时让透明
+        槽临时借一个真颜色的 RGB，量化完再把落进去的索引改回去 —— 于是
+        “最近色撞进透明槽”这件事根本不会发生，全程还是 C 速度。
+      · 透明只看 alpha（调用方先用 index_to_rgba 按“索引 == 该色表的透明
+        索引”造好 alpha），不依赖图里写没写 transparency 元数据。
+    """
+    colors = [tuple(int(v) for v in c[:3]) for c in colors]
+    if not colors:
+        return im.convert("RGB").quantize(colors=256)
+    rgba = im.convert("RGBA")
+    alpha = rgba.getchannel("A")
+    n = len(colors)
+    t_in = (transparent_index is not None and 0 <= transparent_index < n)
+    # 量化用的色表：真颜色之后不够 256 格的部分，用**真颜色循环**填，
+    # 而不是补黑 —— 补黑的话不透明像素会落到那些黑格上（看着是对的，但
+    # 色表里根本没有这个索引号）。
+    pool = [i for i in range(n) if not (t_in and i == transparent_index)]
+    if not pool:
+        pool = [0]
+    quant = list(colors)
+    for i in range(n, 256):
+        quant.append(colors[pool[(i - n) % len(pool)]])
+    remap = {i: pool[(i - n) % len(pool)] for i in range(n, 256)}
+    if t_in and pool:
+        # 透明槽借一个真颜色的 RGB，量化完再把落进去的索引改回去 ——
+        # 这样不透明像素永远不会真的占用透明槽
+        k = _nearest_index(quant[transparent_index], quant, pool)
+        quant[transparent_index] = quant[k]
+        remap[transparent_index] = k
+    pal_im = Image.new("P", (1, 1))
+    pal_im.putpalette(_flat_palette(quant))
+    q = _quantize_to(rgba.convert("RGB"), pal_im)
+    q = _apply_index_map(q, remap)
+    if transparent_index is not None:
+        if alpha.getextrema()[0] < alpha_threshold:
+            mask = alpha.point(
+                lambda v: 255 if v < alpha_threshold else 0)
+            q = Image.composite(
+                Image.new("P", q.size, transparent_index), q, mask)
+        q.info["transparency"] = transparent_index
+    q.putpalette(_flat_palette(colors))
+    return q
+
+
 def map_to_palette(im, colors, transparent_index=None):
     """把任意图按“就近颜色”映射到指定色表（不抖动）。"""
-    pal_im = Image.new("P", (1, 1))
-    flat = []
-    for r, g, b in colors:
-        flat += [r, g, b]
-    pal_im.putpalette(flat)
-    rgba = im.convert("RGBA")
-    q = _quantize_to(rgba.convert("RGB"), pal_im)
-    alpha = rgba.getchannel("A")
-    if transparent_index is not None:
-        if alpha.getextrema()[0] < 128:
-            mask = alpha.point(lambda v: 255 if v < 128 else 0)
-            q = Image.composite(Image.new("P", q.size, transparent_index), q, mask)
-        q.info["transparency"] = transparent_index
-    return q
+    return remap_to_palette(im, colors, transparent_index)
 
 
 def bresenham(x0, y0, x1, y1):
