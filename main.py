@@ -6,17 +6,21 @@
 import json
 import os
 import shutil
+import subprocess
 import sys
+import tempfile
 import zlib
 
-from PyQt5.QtCore import QEvent, QPointF, QProcess, Qt
-from PyQt5.QtGui import QColor, QCursor, QKeySequence
+from PyQt5.QtCore import (QEvent, QPointF, QProcess, Qt, QThread,
+                          pyqtSignal)
+from PyQt5.QtGui import (QColor, QCursor, QFont, QFontInfo, QIcon,
+                         QKeySequence)
 from PyQt5.QtWidgets import (QAbstractButton, QAbstractSlider, QAbstractSpinBox,
                              QApplication, QColorDialog, QDialog, QFileDialog,
                              QHBoxLayout, QInputDialog, QLineEdit, QMainWindow,
-                             QMenu, QMessageBox, QPushButton, QShortcut,
-                             QSplitter, QTabWidget, QTreeView, QVBoxLayout,
-                             QWidget)
+                             QMenu, QMessageBox, QProgressDialog, QPushButton,
+                             QShortcut, QSplitter, QTabWidget, QTreeView,
+                             QVBoxLayout, QWidget)
 
 try:                                  # QtWebEngine 必须在 QApplication 之前导入
     import manual_viewer
@@ -25,12 +29,294 @@ except Exception:                     # pragma: no cover
 
 from core import ImageCache, TempStore, UndoManager, iu
 from core import FrameData, Palette, Project, Track
+import bor_view as bv
 from sprite_ui import (CanvasPanel, CanvasWidget, PaletteGrid, ProjectPanel,
                        ToolPanel, TimelinePanel, TimelineWidget)
 
 MAGIC = b"FGP1"
 EXT = ".fgp"
-APP_TITLE = "Mo改OpenBOR编辑器（OpenBoR MoDefine）v0.1"
+APP_TITLE = "Mo改OpenBOR编辑器（OpenBoR MoDefine）v1.0"
+
+# 界面西文字体：Windows 中文环境的缺省字体是宋体系，英文和数字也拿它画，
+# 笔画糊成一团。这里把**缺省字体**换成 Times New Roman —— 中文字符它里
+# 面没有，Qt 会逐个字回退到系统的中文字体（还是宋体），两边都不受影响。
+LATIN_FONT = "Arial"
+# 只有缺省落在这些宋体系 / 系统缺省字体上才换；用户自己挑过的字体不代劳
+_SIMSUN_FAMILIES = ("simsun", "宋体", "nsimsun", "新宋体", "simsun-extb",
+                    "宋体-extb", "mingliu", "pmingliu", "ms shell dlg",
+                    "ms shell dlg 2", "ms sans serif", "system")
+
+
+def latin_ui_font(base):
+    """把界面缺省字体的**西文**换成 Times New Roman（中文不动）。
+
+    base 不是宋体系就原样返回。字号沿用原来的，但 Times New Roman 在同号
+    下比宋体显小，所以下限抬到 9pt。
+    """
+    info = QFontInfo(base)
+    fam = (info.family() or base.family() or "").strip().lower()
+    key = fam.replace(" ", "").replace("-", "").replace("_", "")
+    if key not in {f.replace(" ", "").replace("-", "").replace("_", "")
+                   for f in _SIMSUN_FAMILIES}:
+        return base
+    f = QFont(base)
+    f.setFamily(LATIN_FONT)
+    ps = info.pointSizeF()
+    if ps <= 0:                       # 拿不到实际字号就用请求的字号
+        ps = base.pointSizeF()
+    f.setPointSizeF(max(9.0, ps or 9.0))
+    return f
+
+
+def build_pak(out_path, data_dir, progress=None, cancel=None):
+    """用 Python 复刻 borpak.exe 的 -b（打包），格式逐字节对齐原版。
+
+    照 paxplode/borpak.c 重写（那个格式**不压缩**，就是拼数据 + 索引）：
+        "PACK" + u32 版本号(0) + 各文件原文顺序拼接
+        + 索引表：每条 u32 pns / u32 off / u32 size / 名字+'\\0'
+        + 末尾 u32 = 索引表起始偏移
+    几个容易踩的细节也照抄了：
+      · 名字规则（put_file）：'/' 一律写成 '\\'，以 data 目录名开头
+        —— 等价于 packer.bat 里 `borpak -b -d data xxx.pak` 得到的 data\\…
+        （引擎里路径全是 "data/…"，所以前缀必须是 data，不能是绝对路径）
+      · 顺序（recursive_dir）：同目录按名字字节序排（scandir 的 alphasort），
+        遇到子目录**原地**递归进去，不是先文件后目录
+    progress(已写字节, 第几个, 共几个) 用来报进度；cancel() 为真就停。
+    返回 (成功与否, 说明文字)。
+    """
+    import struct
+
+    data_dir = os.path.abspath(data_dir)
+    if not os.path.isdir(data_dir):
+        return False, f"不是目录：{data_dir}"
+    base = os.path.basename(data_dir.rstrip("\\/")) or "data"
+
+    def enc(s):
+        # 原版是 C 的 fopen/strlen，Windows 下拿到的是系统 ANSI（GBK）字节。
+        # 编码不了就退回 UTF-8 —— 反正 99% 的素材名都是 ASCII。
+        for enc_name in (("mbcs",) if sys.platform == "win32" else ()) \
+                + ("utf-8",):
+            try:
+                return s.encode(enc_name)
+            except (UnicodeEncodeError, LookupError):
+                continue
+        return s.encode("utf-8", "replace")
+
+    # ---- 1) 按 exe 的顺序列文件（同目录按名字排，遇到子目录**原地**递归） ----
+    files = []                       # [(磁盘路径, pak 内名字 bytes)]
+
+    def rec(d, prefix):
+        try:
+            names = os.listdir(d)
+        except OSError:
+            return
+        # scandir 的 alphasort = 按字节序比名字
+        for n in sorted(names,
+                        key=lambda s: s.encode("utf-8", "surrogateescape")):
+            p = os.path.join(d, n)
+            rel = prefix + "\\" + n
+            if os.path.isdir(p) and not os.path.islink(p):
+                rec(p, rel)                    # 原地递归（深度优先）
+            elif os.path.isfile(p):
+                files.append((p, enc(rel)))
+
+    sys.setrecursionlimit(max(1000, sys.getrecursionlimit()))
+    rec(data_dir, base)
+    total = len(files)
+
+    # ---- 2) 写 pak（先写临时文件，成功才改名，免得留下半个坏包） ----
+    tmp = out_path + ".part"
+    wrote = 0
+    try:
+        with open(tmp, "wb") as out:
+            out.write(b"PACK")
+            out.write(struct.pack("<I", 0))          # packver = 0
+            idx = []
+            for k, (p, nm) in enumerate(files):
+                if cancel and cancel():
+                    raise InterruptedError("已取消")
+                off = out.tell()
+                try:
+                    with open(p, "rb") as fp:
+                        shutil.copyfileobj(fp, out, 1 << 20)
+                except OSError as ex:
+                    raise OSError(f"读不了 {p}：{ex}")
+                size = out.tell() - off
+                idx.append((nm, off, size))
+                wrote += size
+                if progress:
+                    progress(wrote, k + 1, total)
+                if cancel and cancel():
+                    raise InterruptedError("已取消")
+            table = out.tell()
+            for nm, off, size in idx:
+                # pns = 12 + strlen(name) + 1 —— 结尾那个 '\0' 也占一格
+                # （borpak.c：ps->pn.pns = 12 + len，len = strlen(fname)+1，
+                #  FWRITE 写的是 pns-12 个字节，也就是连 \0 一起写进去）
+                out.write(struct.pack("<III", 12 + len(nm) + 1, off, size))
+                out.write(nm + b"\0")
+            out.write(struct.pack("<I", table))
+        os.replace(tmp, out_path)
+    except InterruptedError as ex:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        return False, str(ex)
+    except Exception as ex:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        return False, f"{ex}"
+    return True, f"共 {total} 个文件、{wrote:,} 字节"
+
+
+class PakWorker(QThread):
+    """后台打包：默认用**内置**实现（build_pak，和 borpak.exe 同格式），
+    失败且 paxplode/borpak.exe 在时才退回跑 exe。
+
+    exe 那条路要绕开它的两个坑：覆盖同名 pak 前会在 stdin 上问 y/n、
+    退出时还会 system("pause")。内置那条路没有这些，而且能按文件数报
+    真实进度。
+    """
+
+    sig_msg = pyqtSignal(str, int)          # (进度文字, 百分比)
+    sig_done = pyqtSignal(int, str)         # (返回码, 输出尾巴)
+
+    def __init__(self, exe, data_dir, out_path, parent=None):
+        super().__init__(parent)
+        self.exe = exe
+        self.data_dir = data_dir
+        self.out_path = out_path
+        self._stop = False
+        self.nfiles = 0
+        self.bytes = 0
+
+    def cancel(self):
+        self._stop = True
+
+    def _scan(self):
+        n = sz = 0
+        for root, _dirs, files in os.walk(self.data_dir):
+            for f in files:
+                n += 1
+                try:
+                    sz += os.path.getsize(os.path.join(root, f))
+                except OSError:
+                    pass
+        self.nfiles, self.bytes = n, sz
+        return n, sz
+
+    def run(self):
+        n, sz = self._scan()
+        mb = sz / 1048576.0
+        self.sig_msg.emit(f"共 {n} 个文件、{mb:.1f} MB，正在打包…", 2)
+        # ---- 先走内置实现（不压缩，和 exe 同格式；能报真实进度） ----
+        rc, tail = self._run_builtin()
+        if rc == 0:
+            self.sig_done.emit(rc, tail)
+            return
+        if not os.path.exists(self.exe):
+            self.sig_done.emit(rc, tail)
+            return
+        # ---- 内置没成，退回 paxplode 的 borpak.exe ----
+        keep = tail
+        rc2, tail2 = self._run_exe(n)
+        self.sig_done.emit(rc2, f"{keep}\n\n（已改用 borpak.exe 重试）\n{tail2}"
+                           if rc2 != 0 else tail2)
+
+    def _run_builtin(self):
+        def prog(wrote, k, total):
+            pct = max(2, min(99, int(k * 100.0 / max(1, total))))
+            self.sig_msg.emit(
+                f"打包中…　{k}/{total} 个文件，"
+                f"已写入 {wrote / 1048576.0:.1f} MB", pct)
+
+        okk, msg = build_pak(self.out_path, self.data_dir, progress=prog,
+                             cancel=lambda: self._stop)
+        return (0 if okk else 1), msg
+
+    def _run_exe(self, n):
+        """兜底：跑 paxplode 的 borpak.exe（见 run 里为什么不优先用它）。"""
+        # 工具的输出写进临时文件：管道缓冲区满了会把进程卡死
+        log = tempfile.NamedTemporaryFile(prefix="borpak_", suffix=".log",
+                                          delete=False)
+        log.close()
+        # borpak 覆盖同名 pak 之前会在 stdin 上问一句「y/n」（原版 bat 里就是
+        # 手输那一下）。这里上两道保险，保证它不会卡在那儿等人：
+        #   1. 先把同名 pak 删掉 —— 没有同名文件它就不问了
+        #   2. 再把一个写好了 "y" 的临时文件挂到 stdin —— 万一它还问也能过
+        try:
+            if os.path.exists(self.out_path):
+                os.remove(self.out_path)
+        except OSError:
+            pass
+        ans = tempfile.NamedTemporaryFile(prefix="borpak_ans_", suffix=".txt",
+                                          mode="w", delete=False)
+        try:
+            ans.write("y\n")
+        finally:
+            ans.close()
+        rc, tail = -1, ""
+        try:
+            # -d 要传**相对**目录名：exe 是拿它当文件名前缀拼进 pak 的，
+            # 传绝对路径的话 pak 里的名字就成了 D:\…\data\…，引擎（只读
+            # "data/…"）根本找不到。所以把 cwd 切到 data 的上级，只传 "data"。
+            root = os.path.dirname(os.path.abspath(self.data_dir))
+            rel = os.path.basename(
+                os.path.abspath(self.data_dir).rstrip("\\/")) or "data"
+            with open(ans.name, "rb") as fin, open(log.name, "wb") as fp:
+                pr = subprocess.Popen(
+                    [self.exe, "-b", "-d", rel, self.out_path],
+                    cwd=root, stdin=fin, stdout=fp,
+                    stderr=subprocess.STDOUT)
+            # 压缩后大概是原大小的六成，用来给进度条一个上限
+            est = max(1.0, self.bytes * 0.6)
+            mb = self.bytes / 1048576.0
+            while pr.poll() is None:
+                if self._stop:
+                    pr.terminate()
+                    try:
+                        pr.wait(5)
+                    except Exception:
+                        pass
+                    break
+                self.msleep(200)
+                try:
+                    got = os.path.getsize(self.out_path) \
+                        if os.path.exists(self.out_path) else 0
+                except OSError:
+                    got = 0
+                try:
+                    lines = sum(1 for _ in open(log.name, "rb"))
+                except OSError:
+                    lines = 0
+                pct = max(got / est * 100.0,
+                          (lines / n * 100.0) if n else 0.0)
+                pct = max(2, min(95, pct))
+                self.sig_msg.emit(
+                    f"打包中…　已写入 {got / 1048576.0:.1f} MB"
+                    f"（共 {n} 个文件，约 {mb:.1f} MB）", int(pct))
+            try:
+                pr.wait(10)
+            except Exception:
+                pass
+            rc = pr.returncode if pr.returncode is not None else -1
+            try:
+                with open(log.name, "rb") as fp:
+                    tail = fp.read().decode("utf-8", "replace")[-800:]
+            except OSError:
+                tail = ""
+        except Exception as ex:
+            tail = f"执行失败：{ex}"
+        finally:
+            for p in (log.name, ans.name):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+        return rc, tail or "（工具没有输出）"
 
 
 class MainWindow(QMainWindow):
@@ -48,6 +334,13 @@ class MainWindow(QMainWindow):
         self.browse_idx = None
         self.palette_highlight = None
         self.pencil_mode = False
+        # 铅笔笔刷大小（方形边长，1 = 单像素）；记住上次用的
+        try:
+            self.pencil_size = max(1, int(bv._load_settings()
+                                         .get("pencil_size", 1) or 1))
+        except Exception:
+            self.pencil_size = 1
+        self._brush_cache = None        # (size, [(dx, dy)…])
         self.picker_mode = False
         self.color_isolation = False    # 画布颜色隔离（选中色块高亮显示）
         self._swatch_clip = None        # 色块颜色剪贴板（跨色表 Ctrl+C/V）
@@ -65,7 +358,7 @@ class MainWindow(QMainWindow):
         # ---- 标签页 1：OpenBOR 人物动画编辑（主打功能，放最前） ----
         from openbor_ui import OpenBorPanel
         self.openbor_panel = OpenBorPanel(self)
-        self.tabs.addTab(self.openbor_panel, "OpenBOR 动画编辑")
+        self.tabs.addTab(self.openbor_panel, "动画编辑")
 
         # ---- 标签页 2：关卡编辑（levels.txt + 关卡场景） ----
         from bor_level_ui import LevelPanel
@@ -74,7 +367,7 @@ class MainWindow(QMainWindow):
         self.level_panel.bor = self.openbor_panel
         self.tabs.addTab(self.level_panel, "关卡编辑")
 
-        # ---- 标签页 3：索引图编辑（原有整套 GUI） ----
+        # ---- 标签页 3：索引图编辑 ----
         tab1 = QWidget()
         t1 = QHBoxLayout(tab1)
         t1.setContentsMargins(0, 0, 0, 0)
@@ -97,7 +390,7 @@ class MainWindow(QMainWindow):
         splitter.addWidget(self.tool_panel)
         splitter.setSizes([240, 950, 240])
         t1.addWidget(splitter)
-        self.tabs.addTab(tab1, "索引图编辑")
+        self.tabs.addTab(tab1, "索引图编辑(待测试)")
 
         self.tabs.currentChanged.connect(self._on_tab_changed)
 
@@ -129,6 +422,36 @@ class MainWindow(QMainWindow):
         g.clicked.connect(self._launch_game)
         self.btn_game = g
         self.statusBar().addPermanentWidget(g)
+        # 打包 pak：把 data 目录用 paxplode 的 borpak 压成一个 .pak
+        pk = QPushButton("📦 打包 pak")
+        pk.setObjectName("packBtn")
+        pk.setToolTip("把当前 data 目录打包成 .pak（名字自己起）\n"
+                      "内置实现，和 paxplode 的 borpak.exe 同格式"
+                      "（覆盖同名文件不问 y/n）")
+        pk.setCursor(Qt.PointingHandCursor)
+        pk.setStyleSheet(
+            "QPushButton#packBtn{background:#7a5cc4;color:#ffffff;"
+            "border:1px solid #7a5cc4;border-radius:4px;font-size:12px;"
+            "padding:3px 10px;font-weight:bold;}"
+            "QPushButton#packBtn:hover{background:#8a6bd6;}"
+            "QPushButton#packBtn:pressed{background:#6a4eb0;}")
+        pk.clicked.connect(self._pack_pak)
+        self.btn_pack = pk
+        self.statusBar().addPermanentWidget(pk)
+        # 打开 data 文件夹：改完素材想直接拖文件 / 看目录时不用再翻路径
+        od = QPushButton("🗂 data 文件夹")
+        od.setObjectName("openDataBtn")
+        od.setToolTip("在文件管理器里打开当前 data 目录")
+        od.setCursor(Qt.PointingHandCursor)
+        od.setStyleSheet(
+            "QPushButton#openDataBtn{background:#5a6472;color:#ffffff;"
+            "border:1px solid #5a6472;border-radius:4px;font-size:12px;"
+            "padding:3px 10px;font-weight:bold;}"
+            "QPushButton#openDataBtn:hover{background:#68727f;}"
+            "QPushButton#openDataBtn:pressed{background:#4c5561;}")
+        od.clicked.connect(self._open_data_dir)
+        self.btn_open_data = od
+        self.statusBar().addPermanentWidget(od)
         if manual_viewer is None:
             return
         b = QPushButton("❓")
@@ -176,13 +499,134 @@ class MainWindow(QMainWindow):
         if not ok:
             QMessageBox.warning(self, "启动游戏", f"启动失败：\n{exe}")
 
+    def _open_data_dir(self):
+        """在系统文件管理器里打开 data 目录（改素材、拖文件用）。"""
+        dd = self._game_data_dir()
+        if not dd or not os.path.isdir(dd):
+            QMessageBox.information(self, "打开 data 文件夹",
+                                    "先在动画编辑页导入 data 目录"
+                                    "（或在关卡编辑页载入 levels.txt）。")
+            return
+        p = os.path.abspath(dd)
+        try:
+            if sys.platform == "win32":
+                os.startfile(p)                     # 资源管理器
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", p])
+            else:
+                subprocess.Popen(["xdg-open", p])
+        except Exception as ex:
+            QMessageBox.warning(self, "打开 data 文件夹", f"打开失败：{ex}")
+
+    # ---- 打包 pak（paxplode 的 borpak.exe，不走它的 bat） ----
+    def _borpak_exe(self):
+        """paxplode 自带的 borpak.exe（封装后从 exe 旁的 paxplode 取）。"""
+        return bv.res_path("paxplode", "borpak.exe")
+
+    def _pack_pak(self, wait=False):
+        """把 data 目录打包成用户自己命名的 .pak。
+
+        等价于 packer.bat 里那条命令：borpak -b -d <目录> <pak>，
+        这里由软件直接起进程执行，不依赖 bat。
+        打包走后台线程 + 非模态进度条，界面不会卡住；
+        wait=True 时同步等它跑完（测试用）。
+        """
+        dd = self._game_data_dir()
+        if not dd:
+            QMessageBox.information(self, "打包 pak",
+                                    "先在动画编辑页导入 data 目录"
+                                    "（或在关卡编辑页载入 levels.txt）。")
+            return
+        # 打包走**内置**实现（和 borpak.exe 同格式，见 build_pak）；
+        # paxplode 的 exe 只是兜底，没有也能打。
+        exe = self._borpak_exe()
+        root = os.path.dirname(dd)
+        default = os.path.join(root,
+                               os.path.basename(root) + ".pak")
+        path, _ = QFileDialog.getSaveFileName(
+            self, "打包成 pak（名字自己起）", default,
+            "OpenBOR 打包文件 (*.pak);;所有文件 (*)")
+        if not path:
+            return
+        if not path.lower().endswith(".pak"):
+            path += ".pak"
+        if os.path.abspath(path) == os.path.abspath(dd):
+            QMessageBox.warning(self, "打包 pak", "不能直接把 data 目录本身当 pak。")
+            return
+        if os.path.exists(path):
+            r = QMessageBox.question(self, "打包 pak",
+                                     f"{os.path.basename(path)} 已存在。\n"
+                                     "覆盖它？")
+            if r != QMessageBox.Yes:
+                return
+        # 后台线程跑，前台开一条进度条（非模态 —— 打包时界面照样能操作）
+        dlg = QProgressDialog("准备打包…", "取消", 0, 100, self)
+        dlg.setWindowTitle("打包 pak")
+        dlg.setWindowModality(Qt.NonModal)
+        dlg.setMinimumDuration(0)
+        dlg.setAutoClose(False)
+        dlg.setAutoReset(False)
+        dlg.setValue(0)
+        worker = PakWorker(exe, dd, path, self)
+        self._pak_worker = worker
+        cancelled = [False]
+
+        def on_msg(txt, pct):
+            if cancelled[0] or dlg.wasCanceled():
+                return
+            dlg.setLabelText(txt)
+            dlg.setValue(pct)
+
+        def on_done(rc, tail):
+            dlg.close()
+            self.btn_pack.setEnabled(True)
+            self.statusBar().showMessage("", 0)
+            if cancelled[0]:
+                QMessageBox.information(
+                    self, "打包 pak",
+                    "已取消打包。\n（可能留下一个没打完的包，删掉即可）\n"
+                    + path)
+                return
+            if rc == 0 and os.path.exists(path):
+                sz = os.path.getsize(path)
+                self.statusBar().showMessage(
+                    f"打包完成：{os.path.basename(path)}"
+                    f"（{sz / 1048576.0:,.2f} MB）", 6000)
+                QMessageBox.information(
+                    self, "打包 pak",
+                    f"已生成：\n{path}\n\n"
+                    f"大小 {sz:,} 字节（{sz / 1048576.0:,.2f} MB）")
+                return
+            QMessageBox.warning(
+                self, "打包 pak",
+                "打包没成功。\n\n" + tail.strip()[-600:])
+
+        worker.sig_msg.connect(on_msg)
+        worker.sig_done.connect(on_done)
+
+        def on_cancel():
+            cancelled[0] = True
+            worker.cancel()
+            dlg.setLabelText("正在取消…")
+
+        dlg.canceled.connect(on_cancel)
+        self.btn_pack.setEnabled(False)
+        self.statusBar().showMessage("正在打包（界面仍可操作）…", 0)
+        worker.start()
+        dlg.show()
+        if wait:                    # 测试 / 命令行下要等结果
+            while worker.isRunning():
+                QApplication.processEvents()
+                worker.wait(50)
+
     # ================= 标题 =================
     def update_title(self):
         t = APP_TITLE
         if self.project.file_path:
             t += f" - {os.path.basename(self.project.file_path)}"
-        if self.dirty:
-            t += " *"
+        # #151：索引图编辑器不再给标题栏加脏标记 "*"。
+        # self.dirty 仍然保留 —— 退出 / 新建 / 导入前的「是否保存」询问靠它判断，
+        # 只是不在标题栏上体现。
         self.setWindowTitle(t)
 
     # ================= 全局“空白点击”判定（取消颜色选择用） =================
@@ -514,9 +958,17 @@ class MainWindow(QMainWindow):
         self.sync_align_buttons()
 
     def on_save_hotkey(self):
-        """Ctrl+S：在 OpenBOR 标签页时保存角色 TXT，否则保存工程。"""
-        if self.tabs.currentWidget() is self.openbor_panel:
+        """Ctrl+S：按当前标签页决定存什么。
+
+        OpenBOR 动画页 → 存角色 TXT；关卡页 → 存**当前这一关的 TXT**
+        （不是工程文件；关卡顺序表 levels.txt 走面板上的「保存列表」）；
+        索引图页 → 存工程。
+        """
+        cur = self.tabs.currentWidget()
+        if cur is self.openbor_panel:
             self.openbor_panel.save_hotkey()
+        elif cur is self.level_panel:
+            self.level_panel.save_hotkey()
         else:
             self.save_project()
 
@@ -630,12 +1082,24 @@ class MainWindow(QMainWindow):
             self.push_undo()
             self.project.folder_roots.remove(path)
 
-    def import_images(self, paths, track_idx=None, start_idx=None):
+    def import_images(self, paths, track_idx=None, start_idx=None,
+                      auto=False, track_name=None):
+        """导入一组图片。
+
+        auto=True / track_name 给了 → 「在索引图编辑器打开」那条路：
+        新开一条以 track_name 命名的轨道、从 0 铺起，非索引图直接自动
+        量化（不弹“检测到非索引图”那个对话框），读不了的帧静默跳过。
+        """
         paths = [p for p in paths if iu.is_image(p)]
         if not paths:
             return
         self.push_undo()
         prj = self.project
+        if track_name is not None:
+            track_idx = len(prj.tracks)
+            prj.tracks.append(Track(track_name))
+            if start_idx is None:
+                start_idx = 0
         ti = track_idx if track_idx is not None else prj.current_track
         while ti >= len(prj.tracks):
             prj.tracks.append(Track(f"轨道{len(prj.tracks) + 1}"))
@@ -676,25 +1140,40 @@ class MainWindow(QMainWindow):
                 prj.registry[ap] = {"pal": pal.id, "conv": None}
                 frames.append(FrameData(ap, pal.id, im.size))
         if bad:
-            from sprite_ui import NonIndexedDialog, PaletteAssignDialog
-            dlg = NonIndexedDialog(self, len(paths), len(bad))
-            dlg.exec_()
-            if dlg.choice == NonIndexedDialog.INDEPENDENT:
+            if auto:
+                # 静默处理：读不了 / 量化不了的帧直接跳过，不打断
                 for ap, size in bad:
-                    q = iu.quantize_to_indexed(iu.load(ap))
-                    colors, tidx = iu.palette_colors(q)
-                    pal, _ = prj.add_palette(colors, tidx)
-                    tp = self.temp_store.path("conv")
-                    q.save(tp)
-                    prj.registry[ap] = {"pal": pal.id, "conv": tp}
-                    frames.append(FrameData(tp, pal.id, size))
-            elif dlg.choice == NonIndexedDialog.ASSIGN:
-                dlg2 = PaletteAssignDialog(self, self, [p for p, _ in bad])
-                dlg2.exec_()
-                sizes = dict(bad)
-                for ap, (tp, pid) in dlg2.results.items():
-                    prj.registry[ap] = {"pal": pid, "conv": tp}
-                    frames.append(FrameData(tp, pid, sizes[ap]))
+                    try:
+                        q = iu.quantize_to_indexed(iu.load(ap))
+                        colors, tidx = iu.palette_colors(q)
+                        pal, _ = prj.add_palette(colors, tidx)
+                        tp = self.temp_store.path("conv")
+                        q.save(tp)
+                        prj.registry[ap] = {"pal": pal.id, "conv": tp}
+                        frames.append(FrameData(tp, pal.id, size))
+                    except Exception:
+                        continue
+            else:
+                from sprite_ui import NonIndexedDialog, PaletteAssignDialog
+                dlg = NonIndexedDialog(self, len(paths), len(bad))
+                dlg.exec_()
+                if dlg.choice == NonIndexedDialog.INDEPENDENT:
+                    for ap, size in bad:
+                        q = iu.quantize_to_indexed(iu.load(ap))
+                        colors, tidx = iu.palette_colors(q)
+                        pal, _ = prj.add_palette(colors, tidx)
+                        tp = self.temp_store.path("conv")
+                        q.save(tp)
+                        prj.registry[ap] = {"pal": pal.id, "conv": tp}
+                        frames.append(FrameData(tp, pal.id, size))
+                elif dlg.choice == NonIndexedDialog.ASSIGN:
+                    dlg2 = PaletteAssignDialog(self, self,
+                                               [p for p, _ in bad])
+                    dlg2.exec_()
+                    sizes = dict(bad)
+                    for ap, (tp, pid) in dlg2.results.items():
+                        prj.registry[ap] = {"pal": pid, "conv": tp}
+                        frames.append(FrameData(tp, pid, sizes[ap]))
         if frames:
             track = prj.tracks[ti]
             idx = start_idx if start_idx is not None else len(track.frames)
@@ -702,6 +1181,27 @@ class MainWindow(QMainWindow):
             prj.current_track = ti
             self.timeline_panel.widget.set_playhead(idx)
         self.refresh_all()
+
+    def open_frames_in_sprite(self, paths, title=""):
+        """把一批图片按**出现顺序**平铺到索引图编辑器的时间轴（新开一条轨道）。
+
+        给 OpenBOR 页「在索引图编辑器打开」用：实体 = 它所有动画的所有帧，
+        动画 = 这一条的帧。找不到 / 读不了的帧直接跳过，不弹错不报错。
+        """
+        paths = [p for p in (paths or []) if p and os.path.isfile(p)]
+        if not paths:
+            self.statusBar().showMessage("没有能打开的帧图片", 3000)
+            return False
+        self.import_images(paths, auto=True, track_name=title or "帧序列")
+        for k in range(self.tabs.count()):
+            if "索引图" in self.tabs.tabText(k):
+                self.tabs.setCurrentIndex(k)
+                break
+        self.refresh_all()
+        n = len(paths)
+        self.statusBar().showMessage(
+            f"已在索引图编辑器打开 {n} 张帧图片（{title}）", 4000)
+        return True
 
     @staticmethod
     def place_frames(track, frames, idx):
@@ -1045,7 +1545,19 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"已吸取颜色 {rgb} → {pal.name} 色块 #{idx}", 4000)
 
     # ================= 合并色表 =================
-    def merge_palettes(self):
+    def merge_palettes(self, ask=True):
+        """把选中帧用到的几个色表合并成一个。
+
+        两件事特别小心（老版本就栽在这上头）：
+          1. **透明色**：每个源色表自己的透明索引（没写就按惯例当第 0 格）
+             先摊成 alpha，合并后统一落到新色表的**第 0 格** —— 所有图共用
+             同一个透明索引，透明格不会再被“就近映射”成别的颜色。
+          2. 不透明像素只在**非透明格**里找最近色，所以透明槽不会被某个
+             真颜色占走（见 core.remap_to_palette）。
+
+        ask=True 先弹「合并色表」对话框让用户挑颜色 / 定数量上限；
+        ask=False 就是纯自动（按用到的颜色 + 按次数砍到 256）。
+        """
         prj = self.project
         pals = []
         for ti, fi in sorted(self.selection):
@@ -1054,12 +1566,19 @@ class MainWindow(QMainWindow):
                 p = prj.find_palette(f.palette_id)
                 if p and p not in pals:
                     pals.append(p)
+        if not pals:
+            QMessageBox.information(self, "合并色表", "先选中要合并的帧。")
+            return
         if len(pals) < 2:
             QMessageBox.information(self, "合并色表",
                                     "选中的帧没有使用两个及以上不同的色表。")
             return
         old_ids = {p.id for p in pals}
-        used = {p.id: set() for p in pals}
+        # ---- 1) 每个源色表：自己的透明索引 + 真正用到的索引及像素数 ----
+        src_t = {p.id: (p.transparent_index
+                        if p.transparent_index is not None else 0)
+                 for p in pals}
+        used = {p.id: {} for p in pals}          # 索引 -> 像素数
         for t in prj.tracks:
             for f in t.frames:
                 if f is None or f.is_empty or f.cleared or not f.source_path:
@@ -1070,36 +1589,56 @@ class MainWindow(QMainWindow):
                     im = iu.load(f.source_path)
                 except Exception:
                     continue
-                if im.mode == "P":
-                    used[f.palette_id].update(im.getdata())
-        colors, seen = [], set()
-        for p in pals:
-            for idx in sorted(used[p.id]):
-                c = p.colors[idx]
-                if c not in seen:
-                    seen.add(c)
-                    colors.append(c)
-        if len(colors) > 256:
-            r = QMessageBox.warning(
-                self, "色表溢出",
-                f"合并后的颜色数为 {len(colors)}，超过索引图最多 256 色的限制。\n"
-                "继续将把颜色压缩到 256 色（可能损失部分色彩）。是否继续？",
-                QMessageBox.Ok | QMessageBox.Cancel, QMessageBox.Cancel)
-            if r != QMessageBox.Ok:
-                return
-            from PIL import Image
-            ci = Image.new("RGB", (len(colors), 1))
-            ci.putdata(colors)
-            colors = iu.palette_colors(ci.quantize(colors=256))[0]
-        self.push_undo()
-        tidx = None
+                if im.mode != "P":
+                    continue
+                d = used[f.palette_id]
+                for v in im.getdata():
+                    d[v] = d.get(v, 0) + 1
+        # ---- 2) 共享透明色：按色表顺序取第一个声明了透明索引的 ----
+        tcolor = None
         for p in pals:
             if p.transparent_index is not None:
-                c = p.colors[p.transparent_index]
-                if c in colors:
-                    tidx = colors.index(c)
+                tcolor = tuple(p.colors[p.transparent_index])
                 break
-        new_pal, _ = prj.add_palette(colors, tidx)
+        if tcolor is None:                       # 都没声明 → 按惯例拿第一格
+            tcolor = tuple(pals[0].colors[src_t[pals[0].id]])
+        # ---- 3) 候选颜色（透明色固定排第 0，其余按出现顺序） ----
+        cand, weight = [tcolor], [0]
+        seen = {tcolor}
+        for p in pals:
+            st = src_t[p.id]
+            for idx in sorted(used[p.id]):
+                if idx == st:
+                    weight[0] += used[p.id][idx]     # 透明格的用量记在第 0 格
+                    continue
+                c = tuple(p.colors[idx])
+                if c in seen:
+                    continue
+                seen.add(c)
+                cand.append(c)
+                weight.append(used[p.id][idx])
+        # ---- 4) 让用户挑颜色 / 定上限（#2） ----
+        colors = list(cand)
+        if ask:
+            from sprite_ui import MergePaletteDialog
+            dlg = MergePaletteDialog(self, cand, weight, tcolor,
+                                     limit=min(256, len(cand)))
+            if dlg.exec_() != QDialog.Accepted:
+                return
+            colors = dlg.result_colors()
+        elif len(colors) > 256:
+            order = sorted(range(len(colors)),
+                           key=lambda i: (i != 0, -weight[i], i))
+            keep = set(order[:256])
+            colors = [colors[i] for i in range(len(colors)) if i in keep]
+        if len(colors) < 2:
+            QMessageBox.information(self, "合并色表",
+                                    "至少要保留两种颜色（透明色 + 1）。")
+            return
+        # ---- 5) 建新色表：第 0 格 = 共享透明色 ----
+        self.push_undo()
+        new_pal, _created = prj.add_palette(colors, 0)
+        tidx = new_pal.transparent_index
         for t in prj.tracks:
             for f in t.frames:
                 if f is None or f.palette_id not in old_ids:
@@ -1116,15 +1655,21 @@ class MainWindow(QMainWindow):
                     continue
                 if im.mode == "P":
                     im = im.copy()
-                    iu.apply_palette(im, old)
-                rgba = im.convert("RGBA")
-                q = iu.map_to_palette(rgba, new_pal.colors, new_pal.transparent_index)
+                    iu.apply_palette(im, old)    # 用编辑器里的颜色（可能改过）
+                    st = src_t.get(old.id, 0) if old is not None else 0
+                    # 索引 == 该色表的透明索引 → alpha 0；不看文件里有没有写
+                    # transparency 元数据（这正是老版本把透明色换掉的原因）
+                    rgba = iu.index_to_rgba(im, st)
+                else:
+                    rgba = im.convert("RGBA")
+                q = iu.remap_to_palette(rgba, colors, tidx)
                 tp = self.temp_store.path("merge")
                 q.save(tp)
                 f.source_path = tp
                 f.palette_id = new_pal.id
                 for key, rec in prj.registry.items():
-                    if rec["pal"] in old_ids and (key == old_src or rec.get("conv") == old_src):
+                    if rec["pal"] in old_ids and (key == old_src
+                                                  or rec.get("conv") == old_src):
                         rec["conv"] = tp
         for rec in prj.registry.values():
             if rec["pal"] in old_ids:
@@ -1134,7 +1679,9 @@ class MainWindow(QMainWindow):
         if new_pal in prj.palettes:
             self.browse_idx = prj.palettes.index(new_pal)
         self.refresh_all()
-        self.statusBar().showMessage(f"已合并为 {new_pal.name}（{len(colors)} 色）", 4000)
+        self.statusBar().showMessage(
+            f"已合并为 {new_pal.name}（{len(colors)} 色，透明索引 {tidx}）",
+            4000)
 
     # ================= 铅笔工具 =================
     def set_pencil_mode(self, on):
@@ -1143,7 +1690,42 @@ class MainWindow(QMainWindow):
         self.refresh_all()
         if self.pencil_mode:
             self.statusBar().showMessage(
-                "铅笔模式：先在色表中单击选色，再在画布上拖动涂画；Alt+C 切回鼠标", 5000)
+                f"铅笔模式（笔刷 {self.pencil_size}px）：先在色表中单击选色，"
+                f"再在画布上拖动涂画；Alt+C 切回鼠标", 5000)
+
+    def brush_offsets(self):
+        """铅笔笔刷覆盖的像素偏移（size×size 的方块；size=1 就是单像素）。"""
+        s = max(1, int(self.pencil_size or 1))
+        c = self._brush_cache
+        if c and c[0] == s:
+            return c[1]
+        lo = -(s // 2)
+        offs = [(dx, dy) for dx in range(lo, lo + s)
+                for dy in range(lo, lo + s)]
+        self._brush_cache = (s, offs)
+        return offs
+
+    def set_pencil_size(self, n):
+        """铅笔笔刷大小（1..64 px）；顺手记到本地设置里。"""
+        n = max(1, min(64, int(n or 1)))
+        # 反向同步：快捷键 / 会话恢复改了笔刷时，工具条那个数字框也要跟上
+        sb = getattr(getattr(self, "tool_panel", None), "spin_brush", None)
+        if sb is not None and sb.value() != n:
+            sb.blockSignals(True)
+            sb.setValue(n)
+            sb.blockSignals(False)
+        if n == self.pencil_size:
+            return
+        self.pencil_size = n
+        self._brush_cache = None
+        try:
+            st = bv._load_settings()
+            st["pencil_size"] = n
+            bv._save_settings(st)
+        except Exception:
+            pass
+        if self.pencil_mode:
+            self.statusBar().showMessage(f"铅笔笔刷：{n} × {n} px", 2000)
 
     def toggle_tool(self):
         self.set_pencil_mode(not self.pencil_mode)
@@ -1180,10 +1762,15 @@ class MainWindow(QMainWindow):
         if st is None:
             return
         im = st["im"]
+        w, h = im.size
+        idx = st["idx"]
+        offs = self.brush_offsets()
         x0, y0 = st["last"] if st["last"] else (x, y)
-        for px, py in iu.bresenham(x0, y0, x, y):
-            if 0 <= px < im.width and 0 <= py < im.height:
-                im.putpixel((px, py), st["idx"])
+        for cx, cy in iu.bresenham(x0, y0, x, y):
+            for dx, dy in offs:
+                px, py = cx + dx, cy + dy
+                if 0 <= px < w and 0 <= py < h:
+                    im.putpixel((px, py), idx)
         st["last"] = (x, y)
         im.save(st["path"])
         self.cache.invalidate(st["path"])
@@ -1265,8 +1852,31 @@ class MainWindow(QMainWindow):
 
 def main():
     QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
+    # Windows 任务栏按 AppUserModelID 归组：不设它会拿 python.exe 的图标
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+                "MoDefine.OpenBOR.Editor")
+        except Exception:
+            pass
     app = QApplication(sys.argv)
+    # 缺省字体的英文/数字换 Times New Roman（宋体时才动，见 latin_ui_font）
+    try:
+        app.setFont(latin_ui_font(app.font()))
+    except Exception:
+        pass
+    # 软件图标：ico/MoDefine.ico（封装后从 exe 旁的 ico 目录取）
+    _ic = QIcon()
+    try:
+        _ic = QIcon(bv.res_path("ico", "MoDefine.ico"))
+        if not _ic.isNull():
+            app.setWindowIcon(_ic)
+    except Exception:
+        pass
     w = MainWindow()
+    if not _ic.isNull():
+        w.setWindowIcon(_ic)
     app.installEventFilter(w)   # 全局“空白点击”判定（取消颜色选择）
     w.show()
     sys.exit(app.exec_())
