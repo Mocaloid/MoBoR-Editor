@@ -12,46 +12,186 @@
   bor_timeline  时间轴              bor_undo     撤销 / 重做
 """
 import difflib
+import hashlib
+import json
 import os
 import re
+import time
 from html import escape as _esc
 
-from PyQt5.QtCore import QRect, Qt, QTimer, QUrl
-from PyQt5.QtGui import QBrush, QColor, QFont, QFontMetrics, QPalette
+from PyQt5.QtCore import QEvent, QRect, QSize, Qt, QTimer, QUrl
+from PyQt5.QtGui import (QBrush, QColor, QFont, QFontInfo, QFontMetrics,
+                         QKeySequence, QPalette, QTextCursor, QTextDocument)
 from PyQt5.QtWidgets import (QApplication, QButtonGroup, QCheckBox,
                              QDialog, QFileDialog, QGridLayout, QHBoxLayout,
                              QInputDialog, QLabel, QLineEdit, QListWidget,
-                             QListWidgetItem, QMessageBox, QPlainTextEdit,
+                             QListWidgetItem, QMenu, QMessageBox, QPlainTextEdit,
                              QProgressBar, QPushButton, QScrollArea,
-                             QSplitter, QStyle,
-                             QStyledItemDelegate, QTreeWidget,
+                             QShortcut, QSplitter, QStyle,
+                             QStackedLayout, QStackedWidget,
+                             QStyledItemDelegate, QToolTip, QTreeWidget,
                              QTreeWidgetItem, QVBoxLayout, QWidget, QTextEdit)
 
+# 帧音效播放（可选依赖）。QSoundEffect / QMediaPlayer 都可以设音量，
+# 统一压到 SOUND_VOLUME（不超过原来的一半）；QSound / winsound 没有音量
+# 接口，只作为前两者都不可用时的最后兜底。
 try:                                  # 帧音效播放（可选依赖）
-    from PyQt5.QtMultimedia import QMediaContent, QMediaPlayer, QSound
+    from PyQt5.QtMultimedia import (QMediaContent, QMediaPlayer, QSound,
+                                    QSoundEffect)
 except Exception:                     # pragma: no cover
     QSound = None
     QMediaPlayer = None
+    QSoundEffect = None
+
+SOUND_VOLUME = 0.4                    # 0.0~1.0；QMediaPlayer 用 int(x*100)
 
 from core import iu
 from bor_view import BorCanvas
-from bor_data import (MotionTrack, anim_has_attack, spawn_frames,
+from bor_data import (MotionTrack, anim_has_attack, ci_key, spawn_frames,
                         spawn_index)
 from core import (ERR_BG, ERR_FG, FLASH_ADD, FLASH_DEL, FLASH_MOD,
                   MODE_BTN_QSS, MORE_BTN_QSS, QSS,
                   WARN_BG, WARN_FG, YELLOW_BG)
-from bor_view import (BorHighlighter, BorTextEdit, format_bor_text,
-                      SPECIAL_ATTACK_TYPES)
-from bor_view import BorTimeline
+from bor_view import (BorHighlighter, BorTextEdit, SETTINGS_PATH,
+                      format_bor_text, res_icon, SPECIAL_ATTACK_TYPES)
+
+# 带图标的按钮：只显示图标，不要文字、不要边框（样式里要把 hover/pressed
+# 写全——一旦自定义 stylesheet，全局 QSS 的伪状态就不再生效）
+_ICON_BTN_QSS = ("QPushButton{border:none;background:transparent;"
+                 "border-radius:4px;padding:2px;}"
+                 "QPushButton:hover{background:#e8edf3;}"
+                 "QPushButton:pressed{background:#dbe2ec;}")
+
+
+# 实体类型的排列次序：常用的几类在前，其余按名字排
+TYPE_ORDER = ("player", "enemy", "npc", "obstacle", "item")
+
+# GUI 上显示的标签 → 实际写进 txt 的引擎命令名。
+# 界面文字可以随意本地化（「耗蓝」「quake帧」…），但**写入必须始终是引擎
+# 认得的英文命令**。以前这两者共用同一个字符串，用户把标签改成中文后，
+# 中文就被当成属性名插进动画定义段（energycost 变成「耗蓝 10 0 0」）。
+#
+# 这里用**显式映射表**而不是靠规则猜：每一条本地化标签都写明它对应哪个
+# 引擎命令，改显示文字时只要改这里，写入端永远不受影响；新增本地化标签
+# 忘了登记，field_cmd 会报警而不是偷偷把汉字写进 txt。
+FIELD_LABEL_TO_CMD = {
+    "耗蓝": "energycost",
+    "快攻": "fastattack",
+    "单伤": "attackone",
+    "flip帧": "flipframe",
+    "quake帧": "quakeframe",
+    "weapon帧": "weaponframe",
+    "summon帧": "summonframe",
+    "spawn帧": "spawnframe",
+    "unsummon帧": "unsummonframe",
+    "shoot帧": "shootframe",
+    "throw帧": "throwframe",
+    "toss帧": "tossframe",
+}
+
+
+def field_cmd(label):
+    """界面标签 → 真正写进 txt 的命令名。
+
+    1) 显式别名表（完全改名的，如「耗蓝」→ energycost；「xxx帧」→ xxxframe）
+    2) 「xxx帧」但没登记的：只认 FRAME_INDEX_ARGS 里已知的帧号命令，
+       能还原就还原（兼容以后新加的字段），否则不会瞎猜
+    3) 其余原样返回（本来就是英文命令名）
+
+    任何含非 ASCII 的标签若没登记成功，都会走 _warn_bad_label()，
+    免得「改了界面文字却忘了登记」这种问题再静默写坏角色 txt。
+    """
+    if label in FIELD_LABEL_TO_CMD:
+        return FIELD_LABEL_TO_CMD[label]
+    if label.endswith("帧"):
+        cand = label[:-1] + "frame"
+        if cand in FRAME_INDEX_ARGS:
+            return cand
+    if not ascii_only(label):
+        _warn_bad_label(label)
+    return label
+
+
+def _warn_bad_label(label):
+    """本地化标签没登记到 FIELD_LABEL_TO_CMD 时的显眼提醒。
+
+    不抛异常（不能因为一个标签让整个面板崩掉），但控制台一定要能看到，
+    回归测试也会检查所有字段的 cmd 都是纯 ASCII 英文命令。
+    """
+    print("[字段映射警告] 界面标签 %r 未登记到 FIELD_LABEL_TO_CMD，" % label
+          + "写入 txt 时会把这段界面文字当成命令名！"
+          "请在 openbor_ui.FIELD_LABEL_TO_CMD 里补一条映射。")
+
+# data 目录扫描缓存：统一放在设置文件旁边的 bor_scan_cache/；
+# 默认只保留最近 8 个 data 目录（可在 spriter_settings.json 里改 scan_cache_keep）
+SCAN_CACHE_VERSION = 1
+SCAN_CACHE_KEEP = 8
+SCAN_CACHE_DIR = os.path.join(os.path.dirname(SETTINGS_PATH),
+                              "bor_scan_cache")
+
+
+def _norm_path(p):
+    return os.path.normcase(os.path.abspath(p)) if p else ""
+
+
+def _file_fp(path):
+    """文件指纹（mtime + size）：判断深度检错快照是否还对应当前文件。"""
+    try:
+        st = os.stat(path)
+        return (st.st_mtime, st.st_size)
+    except OSError:
+        return None
+
+
+def _scan_cache_path(data_dir):
+    key = hashlib.sha1(_norm_path(data_dir).encode("utf-8")).hexdigest()
+    return os.path.join(SCAN_CACHE_DIR, key + ".json")
+
+
+def _json_issues(issues):
+    """校验结果 → JSON 可存的形式（行号键 tuple 会变成 list）。"""
+    return [[s, m, k] for s, m, k in (issues or [])]
+
+
+def _json_issues_back(rows):
+    out = []
+    for s, m, k in rows or []:
+        out.append((s, m, tuple(k) if isinstance(k, list) else k))
+    return out
+
+
+def _type_rank(t):
+    """类型下拉里的排序权重（player → enemy → npc → obstacle → item）。"""
+    s = (t or "").strip().lower()
+    return (0, TYPE_ORDER.index(s)) if s in TYPE_ORDER else (1, 0)
+
+
+def _img_btn(icon_name, tip, slot=None):
+    """纯图标按钮（无边框、无文字）：图标 20px、按钮 28px，说明放 tooltip。
+    注意别和 core._icon_btn（字符字形按钮）撞名。"""
+    b = QPushButton("")
+    b.setIcon(res_icon(icon_name))
+    b.setIconSize(QSize(20, 20))
+    b.setFixedSize(28, 28)
+    b.setStyleSheet(_ICON_BTN_QSS)
+    b.setToolTip(tip)
+    if slot is not None:
+        b.clicked.connect(slot)
+    return b
+from bor_view import (ATTACK_PREVIEW_ENABLED, BorTimeline, ascii_only,
+                      make_btn)
 from core import MOD, BorUndo, State
-from bor_view import (CmdField, ColorSwatch, NumEdit, SafeComboBox,
-                      _icon_btn, _lbl, _load_settings, _mk_spin,
-                      _save_settings, _section, _styled_group, _text_width,
-                      _to_int, blocked, refresh_begin, refresh_end)
+from bor_view import (CmdField, ColorSwatch, FRAME_INDEX_ARGS, NumEdit,
+                      SafeComboBox,
+                      _icon_btn, _lbl, _load_settings,
+                      _mk_spin, _save_settings, _section, _styled_group,
+                      _text_width, _to_int, blocked, refresh_begin,
+                      refresh_end)
 from bor_data import (ERR, HEADER_CMDS, HEADER_MULTI_CMDS, WARN, Anim,
-                     EntityDoc, Line, ModelsTxt, bor_dm, canon_line,
-                     deep_validate, dm_sub_cmd, is_script_end,
-                     is_script_start, resolve_frame_path, validate_entity)
+                     EntityDoc, Line, ModelsTxt, anim_is_slam, bor_dm,
+                     canon_line, deep_validate, dm_sub_cmd, is_script_end,
+                     is_script_start, resolve_frame_path, script_line_flags,
+                     validate_entity)
 
 # 特殊攻击类型（替代 attack{#} 的独立命令）
 # ------------------------------------------------------------------
@@ -79,14 +219,50 @@ def _sev_html(sev, msg):
     return '<div style="color:#c07a1a">⚠️ %s</div>' % _esc(msg)
 
 
+class EntItemDelegate(QStyledItemDelegate):
+    """实体列表：被别家 load 的（子实体）在行右边缘画个深灰花体 sub。"""
+
+    SUB_FONTS = ("Segoe Script", "Bradley Hand ITC", "Comic Sans MS",
+                 "Viner Hand ITC", "Times New Roman")
+    SUB_COLOR = QColor(104, 110, 122)          # 深灰
+    SUB_COLOR_SEL = QColor(206, 212, 224)      # 选中行上换个浅灰
+
+    def paint(self, p, opt, idx):
+        super().paint(p, opt, idx)
+        if not idx.data(Qt.UserRole + 1):
+            return
+        sel = bool(opt.state & QStyle.State_Selected)
+        f = QFont(opt.font)
+        for fam in self.SUB_FONTS:
+            f.setFamily(fam)
+            if QFontInfo(f).family().replace(" ", "") == fam.replace(" ", ""):
+                break
+        f.setItalic(True)
+        f.setPointSize(max(7, (opt.font.pointSize() or 10) - 1))
+        p.setFont(f)
+        p.setPen(self.SUB_COLOR_SEL if sel else self.SUB_COLOR)
+        fm = QFontMetrics(f)
+        w = fm.width("sub") + 8
+        r = QRect(opt.rect.right() - w - 4, opt.rect.top(),
+                  w, opt.rect.height())
+        p.drawText(r, Qt.AlignRight | Qt.AlignVCenter, "sub")
+
+
 class AnimItemDelegate(QStyledItemDelegate):
     """动画列表项：名称后面追加 Times New Roman 标记。
 
     A —— 红色加粗：该动画里有攻击框
     f —— 斜体：该动画里有 @script / @cmd 脚本设置
+    S —— 金黄色 + Showcard Gothic：摔技（调用了 slamstart 系列）
     """
 
     MARK_W = 11
+    SLAM_FONTS = ("Showcard Gothic", "Impact", "Viner Hand ITC",
+                  "Times New Roman")
+    SLAM_COLOR = QColor(255, 196, 42)      # 金黄
+    SLAM_COLOR_DIM = QColor(176, 132, 20)  # 选中行上，别被高亮吃掉
+    SCRIPT_COLOR = QColor(40, 92, 196)     # 深蓝：这一动画里有脚本调用
+    SCRIPT_COLOR_SEL = QColor(150, 190, 255)   # 选中行上换个亮一点的蓝
 
     def paint(self, p, opt, idx):
         name = idx.data(Qt.DisplayRole) or ""
@@ -122,10 +298,30 @@ class AnimItemDelegate(QStyledItemDelegate):
                 tf.setBold(True)
                 tf.setItalic(False)
                 p.setPen(QColor(255, 0, 0))
+            elif ch == "S":
+                # 摔技：换一套更“招摇”的字体，并且比别的标记宽一点
+                sf = QFont(opt.font)
+                for fam in self.SLAM_FONTS:
+                    sf.setFamily(fam)
+                    if QFontInfo(sf).family().replace(" ", "") \
+                            == fam.replace(" ", ""):
+                        break
+                sf.setBold(True)
+                sf.setPointSize((opt.font.pointSize() or 10) + 2)
+                p.setFont(sf)
+                p.setPen(self.SLAM_COLOR)
+                p.drawText(QRect(int(x) - 1, r.top() - 1,
+                                 self.MARK_W + 4, r.height()),
+                           Qt.AlignCenter, ch)
+                x += self.MARK_W + 3
+                p.setFont(tf)
+                continue
             else:
                 tf.setBold(False)
                 tf.setItalic(True)
-                p.setPen(fg)
+                # f = 有 @script / @cmd：深蓝色，和名字的灰白分开
+                p.setPen(self.SCRIPT_COLOR_SEL if sel
+                         else self.SCRIPT_COLOR)
             p.setFont(tf)
             p.drawText(QRect(int(x), r.top(), self.MARK_W, r.height()),
                        Qt.AlignCenter, ch)
@@ -144,9 +340,20 @@ class OpenBorPanel(QWidget):
         self.root_dirs = []
         self.models = None
         self.entities = []
+        self._sub_names = set()   # 被别家 load 的实体名（小写）
+        self._sub_loaders = {}    # 子实体名（小写）→ [load 它的实体名]
+        self._scan_meta = {}      # 实体路径（规范化）→ {loads, marks}
+        self._scan_source = ""    # "缓存" / ""：扫描结果从哪来
         self.doc = None
         self._ent_name = None
+        self._loaded_path = None  # #150：最后成功装载的实体路径（列表回滚基准）
         self._cur_issues = []
+        # #163：手动深度检错的结果快照，键为规范化实体路径，值为
+        # (文件指纹, issues)。问题清单刷新时并进实时浅检错结果一起显示。
+        self._deep_issues = {}
+        # #166：硬用「注册名与文件内 name 不一致」的已有 txt 时记下注册名，
+        # _issues_for_display 会实时追加一条错误（不会被浅检错覆盖）。
+        self._name_mismatch = {}
         self.anim_idx = None
         self.frame_idx = 0
         self._saved_text = ""     # 上次装载 / 存盘时的文档文本（判“真改了吗”的基准）
@@ -180,11 +387,14 @@ class OpenBorPanel(QWidget):
         self._dm_new = True          # drawmethod 写法：True=子命令（新）
                                      # False=一整行 10 个整数（老）；随帧自动检测
         self._last_dir = st.get("last_dir", "")
+        self._last_img_dir = st.get("last_img_dir", "")   # 上次选图片的目录
         self._ent_order = []          # 实体列表的显示顺序（存实体下标）
         self._sort_alpha = False      # 实体列表是否按字典序
         self._type_filter = ""        # 只看某一类实体（"" = 全部）
         self._ent_type = {}           # 实体下标 -> type 字段
         self._deep_done = False       # 本次导入是否已做过深度检错
+        self._deep_running = False    # #163：深度检错进行中，禁止插入重扫
+        self._quick_import = False    # 上次导入跳过了浅检错（深度检错要补做）
         self._bbox_clip = None        # BBox 复制 / 粘贴剪贴板
         self._atk_clip = None         # Attack 复制 / 粘贴剪贴板
         self._importing = False       # 正在扫描（防止重入）
@@ -193,6 +403,7 @@ class OpenBorPanel(QWidget):
         self._sim_imgs = {}           # 生成物 / 假人用的图片缓存（路径 → QImage）
         self._ext_docs = {}           # 别的实体文档缓存（小写名 → EntityDoc）
         self._preview_win = None      # 打开的“攻击预览”窗口
+        self._slam_win = None         # 打开的“摔技演示”窗口
         self.setObjectName("borRoot")
         self.setStyleSheet(QSS)
         self._build_ui()
@@ -220,13 +431,37 @@ class OpenBorPanel(QWidget):
             "selection-background-color:#3a6ea5;}" if self._night else "")
         self.txt_edit.set_night(self._night)
         self.highlighter.set_night(self._night)
-        self.btn_night.setText("日间模式" if self._night else "夜间模式")
-        self.btn_night.setChecked(self._night)
+        # 纯图标按钮：当前是夜间就显示"太阳"（点了回日间），反之显示月亮
+        self.btn_night.setIcon(res_icon("icons8-sun.png" if self._night
+                                        else "icons8-moon.png"))
+        self.btn_night.setToolTip("切到日间模式" if self._night
+                                  else "切到夜间模式")
 
     def _toggle_night(self):
         self._night = not self._night
         self._save_pref("night", self._night)
         self._apply_night()
+
+    def eventFilter(self, obj, e):
+        """列表的小快捷键：动画列表 Delete 删除；实体列表点 sub 出提示。"""
+        if obj is getattr(self, "anim_list", None) \
+                and e.type() == QEvent.KeyPress \
+                and e.key() == Qt.Key_Delete:
+            self.del_anim()
+            return True
+        if obj is getattr(self, "ent_list", None) \
+                and e.type() == QEvent.MouseButtonPress \
+                and e.button() == Qt.LeftButton:
+            it = self.ent_list.itemAt(e.pos())
+            if it is not None and it.data(Qt.UserRole + 1):
+                r = self.ent_list.visualItemRect(it)
+                if e.pos().x() >= r.right() - 42:   # sub 标记的命中区
+                    QToolTip.showText(
+                        e.globalPos(), self._sub_tip(it.text()),
+                        self.ent_list, QRect(e.pos(), QSize(1, 1)), 4000)
+                    # 不拦截：提示照弹，行也照常选中
+            return False
+        return super().eventFilter(obj, e)
 
     # ---------------- UI 构建 ----------------
     def _build_ui(self):
@@ -253,21 +488,53 @@ class OpenBorPanel(QWidget):
         self.progress.setTextVisible(False)
         lv.addWidget(self.progress)
         lv.addWidget(_section("实体列表"))
+        # 新建实体放在列表**上面**：图标按钮，和排序 / 刷新 / 深度检错一排
         srow = QHBoxLayout()
         srow.setSpacing(4)
-        self.btn_sort = QPushButton("字典序")
+        self.btn_ent_new = _img_btn(
+            "icons8-add.png",
+            "新建实体：起一个名字，再在指定位置建同名 txt（写入 name 行）\n"
+            "也可直接选一个已有 txt：name 一致则直接载入，不一致时三选一；\n"
+            "两种情况都会在 models.txt 里注册",
+            self.new_entity_file)
+        # 删除实体：和右键菜单一样，弹出「浅删除 / 深删除」两级选择
+        self.btn_ent_del = _img_btn(
+            "icons8-close.png",
+            "删除选中的实体：\n"
+            "浅删除＝只从 models.txt 摘掉注册行；\n"
+            "⚠ 深删除＝连同角色 txt 所在文件夹（含所有子文件夹）一起删掉，"
+            "不可恢复",
+            self.del_entity_current)
+        self.btn_mugen = _img_btn(
+            "mugen.png",
+            "导入 MUGEN 角色：选一个 .def，自动解析同目录的 .sff/.air/"
+            ".snd/.act/.cns/.cmd，\n生成带完整 txt、图片、音效的 "
+            "OpenBOR 角色文件夹并可注册进 models.txt",
+            self.import_mugen_character)
+        #self.btn_sort = QPushButton("字典序")
+        self.btn_sort = _img_btn(
+            "icons8-az.png",
+            "按名排序；再按一次恢复文件顺序",
+            self._toggle_sort)
         self.btn_sort.setCheckable(True)
-        self.btn_sort.setToolTip("按名排序；再按一次恢复文件顺序")
-        self.btn_sort.clicked.connect(self._toggle_sort)
-        self.btn_deep = QPushButton("深度检错")
-        self.btn_deep.setToolTip("逐个实体检查图片/音频引用与 @cmd 函数（较慢）")
-        self.btn_deep.clicked.connect(self.deep_check)
-        self.btn_reload = QPushButton("刷新")
-        self.btn_reload.setToolTip("重新载入当前 data 目录（重新扫描 + 重新检错）")
-        self.btn_reload.clicked.connect(self.reload_folder)
+        #self.btn_sort.setToolTip("")
+        #self.btn_sort.clicked.connect(self._toggle_sort)
+        self.btn_deep = _img_btn(
+            "icons8-medkit.png",
+            "深度检错：逐个实体检查图片/音频引用，并按手册预设函数表 + "
+            "@cmd 函数（较慢）",
+            self.deep_check)
+        self.btn_reload = _img_btn(
+            "icons8-restart.png",
+            "刷新：重新读一遍 models.txt，按注册信息重建实体列表\n"
+            "（失效 / 已注销的条目会被剔除）并重新检错",
+            self.reload_folder)
+        srow.addWidget(self.btn_ent_new)
+        srow.addWidget(self.btn_ent_del)
         srow.addWidget(self.btn_sort)
         srow.addWidget(self.btn_reload)
         srow.addWidget(self.btn_deep)
+        srow.addWidget(self.btn_mugen)
         srow.addStretch(1)
         lv.addLayout(srow)
         # 只看某一类实体（player / enemy / npc / …）
@@ -282,7 +549,13 @@ class OpenBorPanel(QWidget):
         lv.addLayout(frow)
         self.ent_list = QListWidget()
         self.ent_list.setAlternatingRowColors(True)
+        self.ent_list.setItemDelegate(EntItemDelegate(self.ent_list))
         self.ent_list.currentRowChanged.connect(self._on_entity_selected)
+        self.ent_list.installEventFilter(self)   # 点右缘 sub → 原位小提示
+        self.ent_list.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.ent_list.customContextMenuRequested.connect(self._ent_ctx)
+        # 「添加实体」（选已有 txt）不再列出按钮：注册新实体从上面的
+        # 「新建实体」起步，或直接往 models.txt 里手写一行 load
         lv.addWidget(self.ent_list, 1)
         self.lbl_scan = QLabel("")
         self.lbl_scan.setProperty("role", "dim")
@@ -306,15 +579,18 @@ class OpenBorPanel(QWidget):
         # 模式切换：三个互斥按钮（动画编辑 / 文本编辑 / 对照模式）
         mrow = QHBoxLayout()
         mrow.setSpacing(4)
-        self.btn_mode_anim = QPushButton("动画编辑")
-        self.btn_mode_text = QPushButton("文本编辑")
-        self.btn_mode_cmp = QPushButton("对照模式")
+        #self.btn_mode_anim = QPushButton("动画编辑")
+        #self.btn_mode_text = QPushButton("文本编辑")
+        #self.btn_mode_cmp = QPushButton("对照模式")
+        self.btn_mode_anim = make_btn("icons8-aedi.png", "动画编辑")
+        self.btn_mode_text = make_btn("icons8-tedi.png", "文本编辑")
+        self.btn_mode_cmp = make_btn("icons8-dual.png", "对照模式")
+        
+        
         for b, tip in (
                 (self.btn_mode_anim, "画布 + 设置区 + 时间轴"),
                 (self.btn_mode_text, "直接编辑 TXT（Ctrl+滚轮缩放字号）"),
-                (self.btn_mode_cmp,
-                 "左右分栏，两侧互通：左边改动→右边跳行闪烁；"
-                 "右边改完一行→左边跳到对应帧")):
+                (self.btn_mode_cmp, "左右分栏，两侧同步编辑")):
             b.setCheckable(True)
             b.setToolTip(tip)
             b.setStyleSheet(MODE_BTN_QSS)
@@ -333,6 +609,9 @@ class OpenBorPanel(QWidget):
         self.anim_list.setAlternatingRowColors(True)
         self.anim_list.setItemDelegate(AnimItemDelegate(self.anim_list))
         self.anim_list.currentRowChanged.connect(self._on_anim_selected)
+        self.anim_list.installEventFilter(self)  # Delete = 删除选中动画
+        self.anim_list.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.anim_list.customContextMenuRequested.connect(self._anim_ctx)
         mv.addWidget(self.anim_list, 3)
         arow = QHBoxLayout()
         arow.setSpacing(6)
@@ -409,20 +688,35 @@ class OpenBorPanel(QWidget):
         self.tbar.setSpacing(6)
         self.tbar.setContentsMargins(2, 0, 2, 0)
         self.tbar.addWidget(_section("帧"))
-        for text, fn, tip in (
-                ("增…", self.add_frame, "在本帧后插一帧（选图）"),
-                ("删", self.del_frame, "删除本帧"),
-                ("替换…", self.replace_frame, "换本帧图片"),
-                ("复制", self.dup_frame, "复制本帧（只复制图片）")):
-            b = QPushButton(text)
-            b.setToolTip(tip)
-            b.clicked.connect(fn)
-            self.tbar.addWidget(b)
+        for icon, fn, tip in (
+                ("icons8-add-image.png", self.add_frame,
+                 "增加帧：在本帧后插新帧（可多选图片）"),
+                ("icons8-trash.png", self.del_frame, "删除帧：删除本帧"),
+                ("icons8-replace.png", self.replace_frame,
+                 "替换帧：换本帧图片（只选一张；双击时间轴上的帧同效）"),
+                ("icons8-duplicate2.png", self.dup_frame,
+                 "复制帧：复制本帧（只复制图片，不带设置）")):
+            self.tbar.addWidget(_img_btn(icon, tip, fn))
+        self.btn_slam = QPushButton("S 摔技")
+        self.btn_slam.setToolTip(
+            "摔技演示：新开一个窗口，挑一个受击对象，把这套 slam 动作"
+            "按脚本函数的顺序演一遍\n"
+            "（只有调用了 slamstart / slamstart2 / slamstart3 的动画才能按）")
+        self.btn_slam.setStyleSheet(
+            "QPushButton{color:#b07c08;border:1px solid #d8a52a;"
+            "border-radius:4px;padding:3px 8px;font-weight:bold;}"
+            "QPushButton:hover{background:#fdf1d2;}"
+            "QPushButton:pressed{background:#f7e3ae;}"
+            "QPushButton:disabled{color:#9aa0a8;border-color:#c8ccd2;"
+            "background:transparent;}")
+        self.btn_slam.setEnabled(False)
+        self.btn_slam.clicked.connect(self.open_slam_preview)
+        self.tbar.addWidget(self.btn_slam)
         self.tbar.addStretch(1)
-        hint = QLabel("左键平移　右键画框　中键画点　"
-                      "空格播放　←→切帧")
-        hint.setProperty("role", "dim")
-        self.tbar.addWidget(hint)
+        #hint = QLabel("左键平移　右键画框　中键画点　"
+        #              "空格播放　←→切帧")
+        #hint.setProperty("role", "dim")
+        #self.tbar.addWidget(hint)
         av.addLayout(self.tbar)
         self.timeline = BorTimeline(self)
         av.addWidget(self.timeline)
@@ -438,10 +732,18 @@ class OpenBorPanel(QWidget):
         b_reload = QPushButton("重载")
         b_reload.setToolTip("放弃改动，重读 TXT")
         b_reload.clicked.connect(self.reload_entity)
+        # #168：单独给当前实体做一次浅检错 + 深度检错（结果刷新问题清单）
+        self.btn_recheck = QPushButton("重新检错")
+        self.btn_recheck.setToolTip(
+            "重新检错：只对当前实体做一次浅检错 + 深度检错，\n"
+            "问题的增减会立即反映到下方问题清单")
+        self.btn_recheck.clicked.connect(
+            lambda: self.recheck_current_entity())
         self.lbl_dirty = QLabel("")
         self.lbl_dirty.setProperty("role", "warnText")
         self.srow.addWidget(b_save)
         self.srow.addWidget(b_reload)
+        self.srow.addWidget(self.btn_recheck)
         self.srow.addStretch(1)
         self.srow.addWidget(self.lbl_dirty)
         av.addLayout(self.srow)
@@ -452,6 +754,8 @@ class OpenBorPanel(QWidget):
         tv.setContentsMargins(0, 0, 0, 0)
         tv.setSpacing(6)
         self.txt_edit = BorTextEdit()
+        # #158：动画编辑页的文本区显示行号（纯文本 / 对照模式共用本实例）
+        self.txt_edit.set_line_numbers(True)
         f = QFont("Consolas")
         f.setStyleHint(QFont.Monospace)
         f.setPointSize(10)
@@ -461,39 +765,43 @@ class OpenBorPanel(QWidget):
         self.txt_edit.textChanged.connect(self._on_txt_changed)
         # 光标换行 = 上一行改完，这时才把文本同步回文档
         self.txt_edit.cursorPositionChanged.connect(self._on_txt_cursor)
-        self.lbl_cmp_hint = QLabel(
-            "左侧改动 → 右侧跳行闪烁（绿=增 红=删 黄=改）；"
-            "右侧改完一行 → 左侧跳到对应动画/帧")
-        self.lbl_cmp_hint.setProperty("role", "dim")
-        self.lbl_cmp_hint.setVisible(False)
-        tv.addWidget(self.lbl_cmp_hint)
+        # #170：对照模式那串「左侧改动→右侧跳行闪烁」灰色提示已删除
+        self._build_find_bar(tv)
         tv.addWidget(self.txt_edit, 1)
         self.erow2 = QHBoxLayout()
         self.erow2.setSpacing(6)
-        b_close = QPushButton("关闭")
-        b_close.setToolTip("返回动画编辑（有改动会提示）")
-        b_close.clicked.connect(self.close_text)
-        b_tsave = QPushButton("保存")
-        b_tsave.setToolTip("把编辑器里的文本写入 TXT")
-        b_tsave.clicked.connect(self.save_text)
-        b_tsave_close = QPushButton("保存并关闭")
-        b_tsave_close.setObjectName("primaryBtn")
-        b_tsave_close.clicked.connect(self.save_close_text)
+        # 「关闭 / 保存并关闭」已去掉：用中间那排模式按钮切回动画编辑
+        self.btn_tsave = _img_btn("icons8-save.png",
+                                   "保存：把编辑器里的文本写入 TXT",
+                                   self.save_text)
+        # 「重载」：第三方编辑软件改完 TXT 后，及时从磁盘重读，
+        # 免得编辑器里那份旧文本一保存就把外部改动盖掉（write-after-write）
+        self.btn_treload = _img_btn(
+            "icons8-restart.png",
+            "重载：从磁盘重新读取这个 TXT（放弃编辑器里的改动）\n"
+            "第三方软件改完文件后按它，再编辑就不会写回旧内容",
+            self.reload_text)
         self.lbl_txt_dirty = QLabel("")
         self.lbl_txt_dirty.setProperty("role", "warnText")
-        b_opt = QPushButton("一键优化")
-        b_opt.setToolTip("规整缩进/制表符/空行（需再保存才写入）")
-        b_opt.clicked.connect(self.optimize_text)
-        b_night = QPushButton("夜间模式")
-        b_night.setCheckable(True)
-        b_night.setToolTip("夜间配色")
-        b_night.clicked.connect(self._toggle_night)
+        self.btn_opt = _img_btn("icons8-magic.png",
+                                 "一键优化：规整缩进/制表符/空行"
+                                 "（需再保存才写入）",
+                                 self.optimize_text)
+        b_night = _img_btn("icons8-moon.png", "", self._toggle_night)
+        b_night.setToolTip("切到夜间模式")
         self.btn_night = b_night
-        self.erow2.addWidget(b_close)
-        self.erow2.addWidget(b_tsave)
-        self.erow2.addWidget(b_tsave_close)
-        self.erow2.addWidget(b_opt)
+        # #168：文本页工具行（日间/夜间旁）也放一个纯图标检错按钮，
+        # 功能与动画页「重新检错」完全一致。
+        self.btn_trecheck = _img_btn(
+            "icons8-medkit.png",
+            "重新检错：只对当前实体做一次浅检错 + 深度检错，\n"
+            "问题的增减会立即反映到问题清单",
+            lambda: self.recheck_current_entity())
+        self.erow2.addWidget(self.btn_tsave)
+        self.erow2.addWidget(self.btn_treload)
+        self.erow2.addWidget(self.btn_opt)
         self.erow2.addWidget(b_night)
+        self.erow2.addWidget(self.btn_trecheck)
         self.erow2.addStretch(1)
         self.erow2.addWidget(self.lbl_txt_dirty)
         w = QWidget()
@@ -541,21 +849,24 @@ class OpenBorPanel(QWidget):
         r.setSpacing(spacing)
         return r
 
-    def _anim_field(self, cmd, spec):
-        """动画级字段：登记进 self.anim_fields，返回可直接 addWidget 的小部件。"""
-        f = CmdField(self, cmd, spec, frame_level=False)
+    def _anim_field(self, label, spec):
+        """动画级字段。label 只管显示，写进 txt 的用 field_cmd(label)。"""
+        cmd = field_cmd(label)
+        f = CmdField(self, cmd, spec, frame_level=False, label=label)
         self.anim_fields.append(f)
         return f.unit
 
-    def _frame_field(self, cmd, spec):
+    def _frame_field(self, label, spec):
         """帧级附加字段：登记进 self.frame_fields。"""
-        f = CmdField(self, cmd, spec, frame_level=True)
+        cmd = field_cmd(label)
+        f = CmdField(self, cmd, spec, frame_level=True, label=label)
         self.frame_fields.append(f)
         return f.unit
 
-    def _atk_field(self, cmd, spec):
+    def _atk_field(self, label, spec):
         """攻击框附加字段：登记进 self.atk_fields。"""
-        f = CmdField(self, cmd, spec, frame_level=True)
+        cmd = field_cmd(label)
+        f = CmdField(self, cmd, spec, frame_level=True, label=label)
         self.atk_fields.append(f)
         return f.unit
 
@@ -1045,8 +1356,8 @@ class OpenBorPanel(QWidget):
             "drawmethod 的两种写法（二者择一）：\n"
             "子命令 —— drawmethod scale 1.5 / drawmethod flipx 1 …"
             "一行一项（默认，推荐）\n"
-            "一串数 —— drawmethod 256 256 1 0 0 0 0 0 0 0（老写法）\n"
-            "检测到老写法的帧会自动切成老写法；\n"
+            "传统模式 —— drawmethod 256 256 1 0 0 0 0 0 0 0（一整行老写法）\n"
+            "检测到传统写法的帧会自动切成传统模式；\n"
             "手动切换时，本帧已有的另一种写法会被删除重写（会提示）")
         self.btn_dm_mode.clicked.connect(self._dm_mode_clicked)
         top.addWidget(self.btn_dm_mode)
@@ -1059,17 +1370,100 @@ class OpenBorPanel(QWidget):
             "显示时按夹取后的值来，保存时这一行会被改写。")
         top.addWidget(self.lbl_dm_warn)
         v.addLayout(top)
-        # 两列网格：每个子命令一行（启用框 + 值控件）
+        # 两种写法各一套控件，切换时只显示对应的一套：
+        #   页 0 = 子命令（新写法，22 行：启用框 + 值控件）
+        #   页 1 = 一串数（老写法，10 个整数对应的控件）
+        self._dm_stack = QStackedWidget()
         self._dm_rows = {}          # 子命令 -> (启用框, [值控件...])
         self._dm_widgets = []       # nodrawmethod 时整体禁用
-        grid = QGridLayout()
+        page_new = QWidget()
+        grid = QGridLayout(page_new)
+        grid.setContentsMargins(0, 0, 0, 0)
         grid.setHorizontalSpacing(22)
         grid.setVerticalSpacing(3)
         for i, (sub, spec, tip) in enumerate(self._DM_DEFS):
             grid.addWidget(self._mk_dm_row(sub, spec, tip), i % 11, i // 11)
-        v.addLayout(grid)
+        self._dm_stack.addWidget(page_new)              # 0 = 子命令
+        self._dm_stack.addWidget(self._build_dm_legacy_page())  # 1 = 传统模式
+        # 只按当前页算高度：传统模式控件只有一行，组的高度随之变矮
+        self._dm_stack.layout().setStackingMode(QStackedLayout.StackOne)
+        v.addWidget(self._dm_stack)
         self.ck_nodm.toggled.connect(lambda _on: self._dm_sync_enable())
         return gb
+
+    # 老写法 10 个整数的含义顺序（scale / shiftx 以 256=100%）
+    _DM_LEGACY_ORDER = ("scale_x", "scale_y", "flipx", "flipy", "shiftx",
+                        "alpha", "remap", "fillcolor", "rotate", "fliprotate")
+
+    def _build_dm_legacy_page(self):
+        """传统模式（一整行 10 个整数）的专用控件页：所有控件挤一行，
+        整个组的高度也随之变矮。
+
+        每个整数一个控件，控件上直接标含义，不再借用子命令那套；
+        scale / shiftx 按“倍数”显示（1 = 100% = 文件里的 256）。
+        """
+        page = QWidget()
+        h = QHBoxLayout(page)
+        h.setContentsMargins(0, 0, 0, 0)
+        h.setSpacing(4)
+        self._dm_leg = {}           # 字段名 -> 控件（scale 是两个）
+        self._dm_leg_widgets = []   # nodrawmethod 时整体禁用
+
+        def num(key, lo, hi, double=False, tip=""):
+            e = NumEdit(lo, hi, 46, double=double)
+            e.setToolTip(tip)
+            e.editingFinished.connect(lambda: self._dm_changed(False))
+            self._dm_leg[key] = e
+            self._dm_leg_widgets.append(e)
+            return e
+
+        def chk(key, text, tip=""):
+            c = QCheckBox(text)
+            c.setToolTip(tip)
+            c.stateChanged.connect(lambda _s: self._dm_changed(False))
+            self._dm_leg[key] = c
+            self._dm_leg_widgets.append(c)
+            return c
+
+        h.addWidget(_lbl("scale"))
+        num("scale_x", -8.0, 8.0, double=True,
+            tip="整体缩放 x（1=原大，负数=镜像翻转；文件里按 256=100%）")
+        h.addWidget(self._dm_leg["scale_x"])
+        h.addWidget(_lbl("x"))
+        num("scale_y", -8.0, 8.0, double=True,
+            tip="整体缩放 y（1=原大，负数=镜像翻转；文件里按 256=100%）")
+        h.addWidget(self._dm_leg["scale_y"])
+        h.addWidget(_lbl("y"))
+        chk("flipx", "flipx", "水平翻转")
+        h.addWidget(self._dm_leg["flipx"])
+        chk("flipy", "flipy", "垂直翻转")
+        h.addWidget(self._dm_leg["flipy"])
+        h.addWidget(_lbl("shiftx"))
+        num("shiftx", -8.0, 8.0, double=True,
+            tip="倾斜（lean），1=顶部横移一个图宽（文件里按 256=100%）")
+        h.addWidget(self._dm_leg["shiftx"])
+        h.addWidget(_lbl("alpha"))
+        cb = SafeComboBox()
+        cb.addItems(self._dm_combo_items("alpha"))
+        cb.setFixedWidth(88)
+        cb.setToolTip("混合模式（1=半透明 … 6=五成）")
+        cb.set_deferred(self._dm_changed)
+        self._dm_leg["alpha"] = cb
+        self._dm_leg_widgets.append(cb)
+        h.addWidget(cb)
+        h.addWidget(_lbl("remap"))
+        num("remap", 0, 255, tip="换色表编号")
+        h.addWidget(self._dm_leg["remap"])
+        h.addWidget(_lbl("fillcolor"))
+        num("fillcolor", 0, 255, tip="整图填充色（传统模式只支持色表索引）")
+        h.addWidget(self._dm_leg["fillcolor"])
+        h.addWidget(_lbl("rotate"))
+        num("rotate", 0, 359, tip="旋转角度（度）")
+        h.addWidget(self._dm_leg["rotate"])
+        chk("fliprotate", "fliprotate", "先翻转再旋转")
+        h.addWidget(self._dm_leg["fliprotate"])
+        h.addStretch(1)
+        return page
 
     def _mk_dm_row(self, sub, spec, tip):
         """一个 drawmethod 子命令的编辑行（启用框 + 值控件）。"""
@@ -1175,11 +1569,13 @@ class OpenBorPanel(QWidget):
                      if bad else "")
 
     def _dm_sync_enable(self):
-        """按“子命令启用框 + nodrawmethod”刷新值控件的可用状态。"""
+        """按“子命令启用框 + nodrawmethod”刷新两套控件的可用状态。"""
         nodm = self.ck_nodm.isChecked()
         for ck, ctrls in self._dm_rows.values():
             for w in ctrls:
                 w.setEnabled(ck.isChecked() and not nodm)
+        for w in self._dm_leg_widgets:
+            w.setEnabled(not nodm)
 
     # ---------------- 播放（按 delay 还原游戏速度） ----------------
     def start_play(self, mode):
@@ -1243,15 +1639,21 @@ class OpenBorPanel(QWidget):
         return None
 
     def _play_sound(self, path):
-        """真正发声：QSound(仅 wav) → QMediaPlayer(ogg/mp3) → winsound(wav)。
+        """真正发声，音量统一压到 SOUND_VOLUME（原来的一半以下）。
 
-        之前只依赖 QSound，遇到 ogg/mp3 或 QtMultimedia 缺失时完全无声，
-        静音按钮看起来“没有作用”。这里补上多级回退。
+        顺序：QSoundEffect(wav，可设音量) → QMediaPlayer(ogg/mp3/wav，
+        可设音量) → QSound(wav) → winsound(wav)。后两条是 QtMultimedia
+        整体不可用时的最后兜底，它们没有音量接口，所以排在最后。
+        之前 QSound.play 是首位且满音量，用户反馈播放动画时音效太吵。
         """
         is_wav = path.lower().endswith(".wav")
-        if QSound is not None and is_wav:
+        if QSoundEffect is not None and is_wav:
             try:
-                QSound.play(path)
+                if getattr(self, "_sfx", None) is None:
+                    self._sfx = QSoundEffect(self)
+                self._sfx.setSource(QUrl.fromLocalFile(path))
+                self._sfx.setVolume(SOUND_VOLUME)
+                self._sfx.play()
                 return True
             except Exception:
                 pass
@@ -1259,8 +1661,15 @@ class OpenBorPanel(QWidget):
             try:
                 if getattr(self, "_player", None) is None:
                     self._player = QMediaPlayer(self)
+                self._player.setVolume(int(SOUND_VOLUME * 100))
                 self._player.setMedia(QMediaContent(QUrl.fromLocalFile(path)))
                 self._player.play()
+                return True
+            except Exception:
+                pass
+        if QSound is not None and is_wav:
+            try:
+                QSound.play(path)
                 return True
             except Exception:
                 pass
@@ -1302,9 +1711,18 @@ class OpenBorPanel(QWidget):
         self.frame_idx = nxt
         self._play_tick()
 
-    # ---------------- 攻击预览 ----------------
+    # ---------------- 攻击预览（暂时停用，代码保留） ----------------
     def open_attack_preview(self):
-        """时间轴右下角按钮：开一个“关卡场景试打”窗口。"""
+        """时间轴右下角按钮：开一个“关卡场景试打”窗口。
+
+        功能暂时弃用：入口按钮已 disabled，这里再挡一道，避免别的调用
+        路径把窗口弹出来。整个 AttackPreview 代码保留，不删除。
+        """
+        if not ATTACK_PREVIEW_ENABLED:
+            QMessageBox.information(
+                self, "攻击预览",
+                "攻击预览窗口暂时停用（代码保留，未启用）。")
+            return
         a = self.current_anim()
         if a is None:
             QMessageBox.information(self, "攻击预览", "先选一个动画。")
@@ -1329,6 +1747,37 @@ class OpenBorPanel(QWidget):
         self._preview_win = win
         win.destroyed.connect(lambda _=None: setattr(self, "_preview_win",
                                                      None))
+        win.show()
+
+    # ---------------- 摔技演示 ----------------
+    def open_slam_preview(self):
+        """时间轴那排的「S 摔技」：开一个摔技演示 / 编辑窗口。"""
+        a = self.current_anim()
+        if a is None:
+            QMessageBox.information(self, "摔技演示", "先选一个动画。")
+            return
+        if not anim_is_slam(a):
+            QMessageBox.information(
+                self, "摔技演示",
+                f"动画 {a.name} 里没有调用 slamstart / slamstart2 / "
+                "slamstart3，不是摔技。")
+            return
+        self.stop_play()
+        try:
+            from bor_slam import SlamPreview
+        except Exception as ex:
+            QMessageBox.warning(self, "摔技演示", f"加载失败：{ex}")
+            return
+        if self._slam_win is not None:
+            try:
+                self._slam_win.close()
+            except Exception:
+                pass
+            self._slam_win = None
+        win = SlamPreview(self, a)
+        self._slam_win = win
+        win.destroyed.connect(
+            lambda _=None: setattr(self, "_slam_win", None))
         win.show()
 
     # ---------------- 编辑模式（动画 / 文本 / 对照） ----------------
@@ -1379,7 +1828,6 @@ class OpenBorPanel(QWidget):
         # 对照模式同样可以直接改文本，按钮行与文本模式完全一致
         self.txt_edit.setReadOnly(False)
         self.txt_bar.setVisible(mode != self.MODE_ANIM)
-        self.lbl_cmp_hint.setVisible(mode == self.MODE_CMP)
         self._sync_mode_buttons()
         if mode == self.MODE_TEXT:
             # 进文本模式前先把当前文档的文本倒进编辑器，并把基准一并重置：
@@ -1419,6 +1867,249 @@ class OpenBorPanel(QWidget):
         self.txt_edit.blockSignals(False)
         # setPlainText 会把光标带回开头，这里同步一下，免得误判成“换行了”
         self._txt_line = self.txt_edit.textCursor().blockNumber()
+
+    # ---------------- 文本编辑：Ctrl+F 查找 / 批量替换 ----------------
+    def _build_find_bar(self, tv):
+        """编辑器顶部的查找 / 替换条：两行，默认隐藏，Ctrl+F 唤出。
+
+        #140：匹配永远不区分大小写（去掉「区分大小写」开关）；上一个 /
+        下一个 / 关闭换成纯图标按钮；查找框与替换框上下叠放、左边缘对齐。
+        """
+        self.find_bar = QWidget()
+        outer = QVBoxLayout(self.find_bar)
+        outer.setContentsMargins(2, 2, 2, 2)
+        outer.setSpacing(3)
+
+        # ---- 第一行：查找 ----
+        r1 = QHBoxLayout()
+        r1.setSpacing(4)
+        lab_find = QLabel("查找")
+        lab_find.setFixedWidth(46)
+        r1.addWidget(lab_find)
+        self.ed_find = QLineEdit()
+        self.ed_find.setFixedWidth(220)
+        self.ed_find.setPlaceholderText("要找的字符串")
+        self.ed_find.textChanged.connect(self._find_refresh)
+        self.ed_find.returnPressed.connect(self._find_next)
+        r1.addWidget(self.ed_find)
+        self.b_find_prev = _img_btn(
+            "icons8-up.png", "上一个匹配（Shift+F3）", self._find_prev)
+        self.b_find_next = _img_btn(
+            "icons8-down.png", "下一个匹配（F3 / 回车）", self._find_next)
+        r1.addWidget(self.b_find_prev)
+        r1.addWidget(self.b_find_next)
+        self.lbl_find_count = QLabel("0/0")
+        self.lbl_find_count.setFixedWidth(58)
+        self.lbl_find_count.setToolTip("第几个 / 共几个匹配")
+        r1.addWidget(self.lbl_find_count)
+        r1.addStretch(1)
+        self.b_find_close = _img_btn(
+            "icons8-close.png", "关闭查找条（Esc）", self._hide_find_bar)
+        r1.addWidget(self.b_find_close)
+        outer.addLayout(r1)
+
+        # ---- 第二行：替换（与查找框左边缘严格对齐）----
+        r2 = QHBoxLayout()
+        r2.setSpacing(4)
+        lab_repl = QLabel("替换为")
+        lab_repl.setFixedWidth(46)
+        r2.addWidget(lab_repl)
+        self.ed_repl = QLineEdit()
+        self.ed_repl.setFixedWidth(220)
+        self.ed_repl.setPlaceholderText("新字符串（留空＝删除）")
+        self.ed_repl.returnPressed.connect(self._find_replace_all)
+        r2.addWidget(self.ed_repl)
+        b_one = QPushButton("替换")
+        b_all = QPushButton("全部替换")
+        b_one.setToolTip("只替换当前选中的这一处")
+        b_all.setToolTip("把全文里所有匹配一次性换掉（一次 Ctrl+Z 可撤回）")
+        b_one.clicked.connect(self._find_replace_one)
+        b_all.clicked.connect(self._find_replace_all)
+        r2.addWidget(b_one)
+        r2.addWidget(b_all)
+        r2.addStretch(1)
+        outer.addLayout(r2)
+
+        self.find_bar.setVisible(False)
+        tv.addWidget(self.find_bar)
+        self._find_matches = []
+        self._find_index = -1
+        # 只有焦点落在文本编辑器上才响应 Ctrl+F（WidgetShortcut）
+        sc = QShortcut(QKeySequence("Ctrl+F"), self.txt_edit)
+        sc.setContext(Qt.WidgetShortcut)
+        sc.activated.connect(self._show_find_bar)
+        for key, fn in (("F3", self._find_next),
+                        ("Shift+F3", self._find_prev)):
+            s = QShortcut(QKeySequence(key), self.find_bar)
+            s.setContext(Qt.WidgetWithChildrenShortcut)
+            s.activated.connect(fn)
+        s = QShortcut(QKeySequence(Qt.Key_Escape), self.find_bar)
+        s.setContext(Qt.WidgetWithChildrenShortcut)
+        s.activated.connect(self._hide_find_bar)
+
+    def _show_find_bar(self):
+        if self._mode == self.MODE_ANIM:
+            return
+        self.find_bar.setVisible(True)
+        cur = self.txt_edit.textCursor()
+        if cur.hasSelection():
+            self.ed_find.setText(cur.selectedText())
+        else:
+            self.ed_find.selectAll()
+        self.ed_find.setFocus()
+        self._find_refresh()
+
+    def _hide_find_bar(self):
+        self.find_bar.setVisible(False)
+        self.txt_edit.set_find_marks([])
+        self.txt_edit.setFocus()
+
+    def _find_refresh(self, *_a):
+        """重新扫一遍全文，把所有匹配高亮，并把当前项挪到光标之后的第一处。"""
+        s = self.ed_find.text()
+        self._find_matches = []
+        self._find_index = -1
+        if not s:
+            self.txt_edit.set_find_marks([])
+            self.lbl_find_count.setText("0/0")
+            return
+        doc = self.txt_edit.document()
+        # #140 匹配永远不区分大小写
+        flags = QTextDocument.FindFlags(0)
+        cur = QTextCursor(doc)
+        out = []
+        while len(out) < 2000:               # 上限保护，别把超大文件拖死
+            cur = doc.find(s, cur, flags)
+            if cur.isNull():
+                break
+            b = doc.findBlock(cur.selectionStart())
+            if not b.isValid():
+                break
+            out.append((b.blockNumber(),
+                        cur.selectionStart() - b.position(),
+                        cur.selectionEnd() - cur.selectionStart()))
+        self._find_matches = out
+        self.txt_edit.set_find_marks(
+            [(blk, st, ln, "#ffb02e") for blk, st, ln in out[:600]])
+        if not out:
+            self.lbl_find_count.setText("0/0")
+            return
+        # 默认落在光标所在位置之后的第一处，而不是每次都跳回文件开头
+        cp = self.txt_edit.textCursor().position()
+        idx = 0
+        for k, (blk, st, _ln) in enumerate(out):
+            b = doc.findBlockByNumber(blk)
+            if b.position() + st >= cp:
+                idx = k
+                break
+        self._find_goto(idx)
+
+    def _find_goto(self, i):
+        if not self._find_matches:
+            return
+        i %= len(self._find_matches)
+        self._find_index = i
+        blk, st, ln = self._find_matches[i]
+        doc = self.txt_edit.document()
+        b = doc.findBlockByNumber(blk)
+        if not b.isValid():
+            return
+        c = QTextCursor(b)
+        c.setPosition(b.position() + st)
+        c.setPosition(b.position() + st + ln, QTextCursor.KeepAnchor)
+        self.txt_edit.setTextCursor(c)
+        self.txt_edit.ensureCursorVisible()
+        self.lbl_find_count.setText(f"{i + 1}/{len(self._find_matches)}")
+
+    def _find_next(self):
+        if not self._find_matches:
+            self._find_refresh()
+            return
+        self._find_goto(self._find_index + 1 if self._find_index >= 0 else 0)
+
+    def _find_prev(self):
+        if not self._find_matches:
+            self._find_refresh()
+            return
+        self._find_goto(self._find_index - 1 if self._find_index >= 0 else 0)
+
+    def _find_replace_one(self):
+        if self._find_index < 0 or self._find_index >= len(self._find_matches):
+            return
+        blk, st, ln = self._find_matches[self._find_index]
+        doc = self.txt_edit.document()
+        b = doc.findBlockByNumber(blk)
+        if not b.isValid():
+            return
+        c = QTextCursor(b)
+        c.setPosition(b.position() + st)
+        c.setPosition(b.position() + st + ln, QTextCursor.KeepAnchor)
+        c.insertText(self.ed_repl.text())
+        self._find_refresh()
+
+    def _find_replace_all(self):
+        s = self.ed_find.text()
+        if not s or not self._find_matches:
+            return
+        r = self.ed_repl.text()
+        doc = self.txt_edit.document()
+        # 从后往前替换：前面的位置不会因前面插入/删除而串位
+        cur = QTextCursor(doc)
+        cur.beginEditBlock()             # 整批算一次撤销
+        for blk, st, ln in reversed(self._find_matches):
+            b = doc.findBlockByNumber(blk)
+            if not b.isValid():
+                continue
+            c = QTextCursor(b)
+            c.setPosition(b.position() + st)
+            c.setPosition(b.position() + st + ln, QTextCursor.KeepAnchor)
+            c.insertText(r)
+        cur.endEditBlock()
+        n = len(self._find_matches)
+        self._find_refresh()
+        self._status_tip(f"已替换 {n} 处")
+
+    # ---------------- 文本编辑：重载（防 write-after-write） ----------------
+    def reload_text(self):
+        """从磁盘重读 TXT：第三方编辑软件改完文件后及时同步。
+
+        编辑器里那份文本若还是旧的，直接「保存」就会把外部改动整个盖掉
+        （write-after-write）。这里以**磁盘原文**为准重建文档和编辑器，
+        并把「已存盘基准」一并立起来，之后的保存就不会再写旧内容。
+        """
+        if self.doc is None:
+            return
+        if self._txt_modified():
+            r = QMessageBox.question(
+                self, "重载确认",
+                "编辑器里有未保存的修改，重载会丢弃它们并从磁盘重新读取。\n"
+                "是否继续？",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if r != QMessageBox.Yes:
+                return
+        try:
+            with open(self.doc.path, "r", encoding="utf-8",
+                      errors="replace") as fp:
+                txt = fp.read()
+        except Exception as ex:
+            QMessageBox.warning(self, "重载失败", str(ex))
+            return
+        self.doc.load_text(txt, self.doc.path)
+        self.anim_idx = min(self.anim_idx or 0,
+                            max(0, len(self.doc.anims) - 1))
+        self.frame_idx = 0
+        self._txt_original = txt
+        self.txt_edit.blockSignals(True)
+        self.txt_edit.setPlainText(txt)
+        self.txt_edit.blockSignals(False)
+        self._txt_line = self.txt_edit.textCursor().blockNumber()
+        self.dirty = False
+        self.lbl_txt_dirty.setText("")
+        self.lbl_dirty.setText("")
+        self.timeline.clear_cache()
+        self._refresh_all()
+        self._undo_reset()
+        self._status_tip("已从磁盘重载 TXT。")
 
     # ---------------- 播放锁：播放中禁止任何修改 ----------------
     @property
@@ -1759,6 +2450,7 @@ class OpenBorPanel(QWidget):
                 return
             self._ent_name = name
             self._cur_issues = issues
+            self._loaded_path = path        # #150：撤销切实体也要更新回滚基准
             self.stop_play()
             self.timeline.clear_cache()
             self.ent_list.blockSignals(True)
@@ -1809,6 +2501,7 @@ class OpenBorPanel(QWidget):
         self.dirty = False                   # 再以这份文本立为新基准
         self.timeline.clear_cache()
         self._refresh_all()
+        self._update_scan_cache_current()   # 文本保存也同步扫描缓存
         self._undo_reset()         # 文本另存了一份，撤销栈作废
         return True
 
@@ -1817,7 +2510,7 @@ class OpenBorPanel(QWidget):
             self._exit_text_mode()
 
     def optimize_text(self):
-        """一键优化：只在编辑器里规整格式，写文件仍需“保存”。"""
+        """一键优化：规整格式；有改动就走普通「未保存」状态（#149）。"""
         if self.doc is None:
             return
         txt = self.txt_edit.toPlainText()
@@ -1831,10 +2524,10 @@ class OpenBorPanel(QWidget):
         self.txt_edit.setTextCursor(cur)
         if self._cmp_mode:
             self._sync_text_to_doc()    # 对照模式下改动直接落回文档
-        self.lbl_txt_dirty.setText("● 未保存（已优化）")
-        QMessageBox.information(
-            self, "一键优化",
-            "已规整缩进/制表符/空行。\n这是编辑器内的改动，点“保存”才写入。")
+        # #149：不再设「未保存（已优化）」特殊标签、也不再弹说明窗。
+        # setPlainText 触发的 textChanged 本来就会按普通 dirty 链路刷新
+        # 标记；这里显式补一次，保证文本/对照模式都落到普通未保存状态。
+        self._on_txt_changed()
 
     def save_hotkey(self):
         """Ctrl+S：在 OpenBOR 编辑器里保存当前角色 TXT（有改动必弹确认）。"""
@@ -1865,11 +2558,234 @@ class OpenBorPanel(QWidget):
             return
         self._enter_mode(self.MODE_ANIM)
 
+    # ---------------- 导入 / 扫描缓存 ----------------
+    @staticmethod
+    def _doc_loads(doc):
+        """实体 header 里所有 load 的名字（load 可以写多行）。"""
+        out = []
+        for ln in getattr(doc, "pre_lines", []) or []:
+            if ln.cmd() != "load":
+                continue
+            a = ln.args()
+            if a and a[0] and a[0] not in out:
+                out.append(a[0])
+        return out
+
+    def _doc_anim_marks(self, doc):
+        """实体各动画的列表标记：A 攻击框 / f 脚本 / S 摔技。"""
+        out = []
+        for a in getattr(doc, "anims", []) or []:
+            frames = a.frames()
+            marks = ""
+            if any(fr["attack"] and self._has_atk_box(fr["attack"][1])
+                   for fr in frames):
+                marks += "A"
+            if any(fr.get("script") or fr.get("atcmd") for fr in frames):
+                marks += "f"
+            if anim_is_slam(a):
+                marks += "S"
+            out.append([a.name, marks])
+        return out
+
+    def _resolve_model_path(self, rel):
+        for root in self.root_dirs:
+            p = os.path.join(root, rel.replace("/", os.sep))
+            if os.path.exists(p):
+                return os.path.abspath(p)
+        return None
+
+    def _scan_signature(self):
+        """data 目录当前状态的指纹：models.txt + 每个实体 txt 的mtime/size。"""
+        if self.models is None:
+            return None
+        try:
+            st = os.stat(self.models.path)
+            msig = [st.st_mtime_ns, st.st_size]
+        except OSError:
+            return None
+        ents = []
+        for kind, name, rel in self.models.entities:
+            p = self._resolve_model_path(rel)
+            rec = [kind, name, rel, p]
+            if p:
+                try:
+                    st = os.stat(p)
+                    rec += [st.st_mtime_ns, st.st_size]
+                except OSError:
+                    rec += [None, None]
+            else:
+                rec += [None, None]
+            ents.append(rec)
+        return {"models": msig, "entities": ents}
+
+    def _cache_keep(self):
+        try:
+            return max(1, int(self._settings.get("scan_cache_keep",
+                                                 SCAN_CACHE_KEEP)))
+        except Exception:
+            return SCAN_CACHE_KEEP
+
+    def _prune_scan_cache(self):
+        """只留最近打开/写入的 N 个 data 目录缓存。"""
+        try:
+            files = [os.path.join(SCAN_CACHE_DIR, f)
+                     for f in os.listdir(SCAN_CACHE_DIR)
+                     if f.endswith(".json")]
+            files.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+            for p in files[self._cache_keep():]:
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+        except OSError:
+            pass
+
+    def _read_scan_cache(self, sig):
+        """同目录且指纹一致才用缓存；命中也算“最近使用”。"""
+        if not self.data_dir or sig is None:
+            return None
+        path = _scan_cache_path(self.data_dir)
+        try:
+            with open(path, "r", encoding="utf-8") as fp:
+                d = json.load(fp)
+            if d.get("version") != SCAN_CACHE_VERSION \
+                    or _norm_path(d.get("data_dir")) != _norm_path(self.data_dir) \
+                    or d.get("signature") != sig:
+                return None
+            os.utime(path, None)       # 触碰一下，最近 N 个按它排
+            self._prune_scan_cache()
+            return d
+        except Exception:
+            return None
+
+    def _write_scan_cache(self):
+        """把当前实体列表、检错结果、sub 关系、动画 A/f/S 标记落盘。"""
+        if not self.data_dir or self.models is None:
+            return
+        sig = self._scan_signature()
+        if sig is None:
+            return
+        entries = []
+        for i, (name, path, issues) in enumerate(self.entities):
+            # #171：对齐后 entities 与 models.entities 不再保证下标一一对应
+            # （失效条目会被剔除），rel 直接按路径反算，别再按下标取。
+            rel = (self._ent_rel(path) or "") if path else ""
+            meta = self._scan_meta.get(_norm_path(path), {}) if path else {}
+            entries.append({
+                "name": name, "rel": rel, "path": path,
+                "type": self._ent_type.get(i, ""),
+                "issues": _json_issues(issues),
+                "loads": list(meta.get("loads", [])),
+                "marks": list(meta.get("marks", [])),
+            })
+        d = {
+            "version": SCAN_CACHE_VERSION,
+            "data_dir": self.data_dir,
+            "saved_at": time.time(),
+            "signature": sig,
+            "quick": bool(getattr(self, "_quick_import", False)),
+            # #163：深度检错结果也进了 entities[i].issues，落盘时记一笔，
+            # 下次从缓存恢复才能把它重新挂回问题清单。
+            "deep": bool(getattr(self, "_deep_done", False)),
+            "entities": entries,
+            "sub_loaders": {k: list(v) for k, v in self._sub_loaders.items()},
+        }
+        try:
+            os.makedirs(SCAN_CACHE_DIR, exist_ok=True)
+            path = _scan_cache_path(self.data_dir)
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fp:
+                json.dump(d, fp, ensure_ascii=False, separators=(",", ":"))
+            os.replace(tmp, path)
+            self._prune_scan_cache()
+        except Exception:
+            pass                         # 缓存只是加速，失败不影响主功能
+
+    def _scan_from_cache(self, cache, total):
+        """指纹一致：直接从 JSON 恢复实体列表，不逐个读实体 / 检错。"""
+        # 缓存是「快速导入」产生的，标记要一起恢复：深度检错得补做浅检错
+        self._quick_import = bool(cache.get("quick"))
+        self._deep_done = bool(cache.get("deep"))   # #163
+        self._sub_loaders = {
+            str(k).lower(): [str(x) for x in v]
+            for k, v in (cache.get("sub_loaders") or {}).items()}
+        self._sub_names = set(self._sub_loaders)
+        for i, e in enumerate(cache.get("entities") or []):
+            name = e.get("name") or ""
+            path = e.get("path")
+            issues = _json_issues_back(e.get("issues"))
+            self.entities.append((name, path, issues))
+            if path and self._deep_done:
+                # #163：缓存里存的是上次深度检错的结果，恢复成快照，
+                # 否则问题清单只会显示实时浅检错、深度错误又「看不见」。
+                self._deep_issues[_norm_path(path)] = (_file_fp(path), issues)
+            self._ent_type[i] = e.get("type") or ""
+            self._ent_order.append(i)
+            if path:
+                self._scan_meta[_norm_path(path)] = {
+                    "loads": list(e.get("loads") or []),
+                    "marks": [list(x) for x in (e.get("marks") or [])],
+                }
+            self.ent_list.addItem(self._ent_item(i))
+            self.progress.setValue(i + 1)
+        self.lbl_scan.setText(
+            f"共 {len(self.entities)} 个实体（读取扫描缓存，已跳过检错）")
+        self.progress.setValue(max(1, total))
+        QApplication.processEvents()
+
+    def _remove_loader(self, loader):
+        """某个实体重存前，先摘掉它旧 load 行留下的 sub 关系。"""
+        low = str(loader or "").lower()
+        if not low:
+            return
+        for sub in list(self._sub_loaders):
+            vals = [x for x in self._sub_loaders[sub]
+                    if str(x).lower() != low]
+            if vals:
+                self._sub_loaders[sub] = vals
+            else:
+                del self._sub_loaders[sub]
+        self._sub_names = set(self._sub_loaders)
+
+    def _update_scan_cache_current(self):
+        """当前实体保存后：刷新它在缓存里的检错 / sub / A/f/S 信息。"""
+        doc = self.doc
+        if doc is None or not self.data_dir or not doc.path:
+            return
+        name = doc.header_get("name")
+        loader = name[0] if name and name[0] else self._ent_name
+        old = self._ent_name
+        for x in {str(old or ""), str(loader or "")}:
+            self._remove_loader(x)
+        self._note_subs(doc)
+        self._scan_meta[_norm_path(doc.path)] = {
+            "loads": self._doc_loads(doc),
+            "marks": self._doc_anim_marks(doc),
+        }
+        # type 也可能被改：列表过滤与缓存一起跟上
+        t = doc.header_get("type")
+        typ = t[0].lower() if t and t[0] else ""
+        for i, (_n, p, _issues) in enumerate(self.entities):
+            if p == doc.path:
+                self._ent_type[i] = typ
+                break
+        self._write_scan_cache()
+
     # ---------------- 导入 / 扫描 ----------------
-    def import_folder(self, folder=None):
-        """导入 data 目录；folder 为空则弹窗选择。路径会记到本地，下次自动载入。"""
-        if getattr(self, "_importing", False):
-            return                     # 防止扫描中的 processEvents 触发重入
+    def import_folder(self, folder=None, use_cache=True, ask_check=None):
+        """导入 data 目录；folder 为空则弹窗选择。路径会记到本地，下次自动载入。
+
+        use_cache=False 是「刷新」按钮专用：强制重扫，不吃扫描缓存。
+        ask_check：是否弹窗问「要不要做浅检错」；None = 只在用户**主动选目录**
+        时问（启动自动载入不打扰）。选「快速导入」会记下标记，之后点
+        「深度检错」时把这次跳过的浅检错一起补做。
+        """
+        if getattr(self, "_importing", False) or \
+                getattr(self, "_deep_running", False):
+            # #163：扫描 / 深度检错进行中。deep_check 里的 processEvents 会让
+            # 待处理的启动自动载入（singleShot(0)）插进来重扫，把刚算出的
+            # 深度结果连同 entities / doc 一起清空 —— 那正是「点了没结果」。
+            return
         if self._text_mode:
             QMessageBox.information(self, "文本编辑中", "请先关闭文本编辑。")
             return
@@ -1884,38 +2800,163 @@ class OpenBorPanel(QWidget):
             QMessageBox.warning(self, "导入失败",
                                 "没有 models.txt，已拒绝导入。")
             return
+        # ---- 浅检错确认：推荐检一下；快速导入留标记 ----
+        if ask_check is None:
+            ask_check = (folder is None)
+        # 不弹窗（启动自动载入 / 手动「刷新」）一律按**正常检错**导入，
+        # 不沿用上次的快速导入标记 —— 免得用户什么都没点就被静默跳过了
+        # 检错。弹窗时才由用户当场选；从缓存恢复的标记由 _scan_from_cache
+        # 负责还原（同一目录保持上次的选择）。
+        quick = False
+        if ask_check:
+            box = QMessageBox(self)
+            box.setWindowTitle("导入设置")
+            box.setIcon(QMessageBox.Question)
+            box.setText("导入时要不要顺带做一次浅检错？")
+            box.setInformativeText(
+                "浅检错会检查实体 Header 字段、动画名 / 编号 / 重复等，"
+                "并把问题直接在实体列表里标红 —— 推荐做一次，只多花一点时间。\n\n"
+                "「快速导入」只解析实体、跳过检错；之后点「深度检错」时，"
+                "会把这次跳过的浅检错一起补做。")
+            b_check = box.addButton("浅检错并导入（推荐）",
+                                    QMessageBox.AcceptRole)
+            b_quick = box.addButton("快速导入", QMessageBox.DestructiveRole)
+            b_cancel = box.addButton("取消", QMessageBox.RejectRole)
+            box.setDefaultButton(b_check)
+            box.exec_()
+            clicked = box.clickedButton()
+            if clicked is None or clicked is b_cancel:
+                return
+            quick = (clicked is b_quick)
         self._last_dir = os.path.abspath(d)
         self._save_pref("last_dir", self._last_dir)
         self.data_dir = os.path.abspath(d)
         self.root_dirs = [os.path.dirname(self.data_dir), self.data_dir]
         self.models = ModelsTxt(mp)
-        self.entities = []
-        self.ent_list.clear()
+        # #157：顺序表必须先于数据清空，列表清空全程屏蔽信号，避免
+        # clear() 触发的 currentRowChanged 在 entities 已空、_ent_order
+        # 还是旧下标时滚进 _revert_entity_row 造成 IndexError。
         self._ent_order = []
+        self.entities = []
+        self.ent_list.blockSignals(True)
+        self.ent_list.clear()
+        self.ent_list.blockSignals(False)
         self._ent_type = {}          # 实体下标 -> type 字段（给过滤下拉用）
+        self._sub_names = set()      # 换目录时旧目录的 sub 关系不能带过去
+        self._sub_loaders = {}
+        self._scan_meta = {}
+        self._scan_source = ""
+        self._deep_issues = {}   # #163：换目录，旧目录的深度检错快照作废
+        self._name_mismatch = {}  # #166：换目录，name 不一致标记一并作废
         self._deep_done = False
+        self._quick_import = quick   # 快速导入：浅检错留到深度检错时补做
         self.doc = None
         self._ent_name = None
+        self._loaded_path = None    # #150：换目录后没有「当前条目」可回滚
         self._cur_issues = []
         self._refresh_all()
         self._importing = True
         self.progress.setVisible(True)
         total = len(self.models.entities)
         self.progress.setRange(0, max(1, total))
+        sig = self._scan_signature()
+        cache = self._read_scan_cache(sig) if use_cache else None
+        if cache is not None and not quick and cache.get("quick"):
+            cache = None              # 上次快速导入、这次要检错 → 重新扫
         try:
-            self._scan_entities(total)
+            if cache is not None:
+                self._scan_source = "缓存"
+                self._scan_from_cache(cache, total)
+            else:
+                self._scan_entities(total, quick)
+                self._write_scan_cache()
         finally:
             self._importing = False
             self.progress.setVisible(False)
+        # #171：不管走「重扫」还是「扫描缓存恢复」，最后都以当前
+        # models.txt 的注册信息为准对齐一遍，剔除失效 / 多余条目。
+        # 实跑发现过：models.txt 里已经没了（或 txt 文件失效）的实体
+        # 仍在列表留一个条目、点开毫无反应 —— 正确做法是连条目都不留。
+        self._align_list_with_models()
         self._rebuild_type_combo()
-        if self._sort_alpha or getattr(self, "_type_filter", ""):
-            # 字典序 / 类别过滤下扫描完再统一重排
-            self._rebuild_ent_list()
-        else:
-            self._update_scan_label()
+        self._rebuild_ent_list()      # 无条件重建 UI（带排序 / 过滤）
+        if quick:
+            self.lbl_scan.setText(
+                f"共 {len(self.entities)} 个实体（快速导入：未做浅检错，"
+                "点「深度检错」会一起补做）")
 
-    def _scan_entities(self, total):
-        """逐个解析实体；每扫完一个就加进列表，已扫描的实体立即可点击。"""
+    def _align_list_with_models(self):
+        """#171：让实体列表严格与当前 models.txt 的注册信息一致。
+
+        每次导入 / 重载（含扫描缓存恢复）之后调用。以 models.entities
+        为权威：解析每个注册项的实际路径，txt 文件不存在的注册项直接
+        不建条目（连条目都不留，避免「点开毫无反应」的空壳）；列表里
+        残留、models 里已经没有的条目一律剔除；models 里新加但列表
+        还没有的注册项补上。旧的检错结果 / 类型按路径复用，省重解析。
+        """
+        if self.models is None:
+            return
+        old = {}
+        for i, (name, path, issues) in enumerate(self.entities):
+            if path:
+                old[_norm_path(path)] = (issues, self._ent_type.get(i, ""))
+        quick = bool(getattr(self, "_quick_import", False))
+        ents, types = [], {}
+        for _kind, name, rel in self.models.entities:
+            path = None
+            for root in self.root_dirs:
+                p = os.path.join(root, rel.replace("/", os.sep))
+                if os.path.exists(p):
+                    path = p
+                    break
+            if path is None:
+                continue                  # 失效注册：连条目都不留
+            key = _norm_path(path)
+            rec = old.get(key)
+            if rec is not None:
+                issues, typ = rec
+            else:
+                typ, issues = "", []
+                if not quick:
+                    try:
+                        doc = EntityDoc(path)
+                        issues = validate_entity(doc, self.models,
+                                                 self.root_dirs)
+                        t = doc.header_get("type")
+                        typ = t[0].lower() if t and t[0] else ""
+                    except Exception as ex:
+                        issues = [(ERR, f"解析失败: {ex}", None)]
+            ents.append((name, path, issues))
+            types[len(ents) - 1] = typ
+        # 路径类映射同步收敛，失效 key 不再挂着旧数据
+        keep = set(_norm_path(p) for _n, p, _i in ents)
+        self._scan_meta = {k: v for k, v in self._scan_meta.items()
+                           if k in keep}
+        self._deep_issues = {k: v for k, v in self._deep_issues.items()
+                             if k in keep}
+        self._name_mismatch = {k: v for k, v in self._name_mismatch.items()
+                               if k in keep}
+        self.entities = ents
+        self._ent_type = types
+        self._ent_order = list(range(len(ents)))
+        # 当前打开的实体若已失效，清掉，否则问题清单 / 画布还挂着它
+        cur = (_norm_path(self.doc.path)
+               if (self.doc and self.doc.path) else None)
+        if cur is not None and cur not in keep:
+            self.doc = None
+            self._ent_name = None
+            self._loaded_path = None
+            self._cur_issues = []
+            self._refresh_all()           # 清单 / 画布同步清成「未选择」
+        self.ent_list.blockSignals(True)
+        self.ent_list.clear()
+        self.ent_list.blockSignals(False)
+
+    def _scan_entities(self, total, quick=False):
+        """逐个解析实体；每扫完一个就加进列表，已扫描的实体立即可点击。
+
+        quick=True：只解析（type / load / 动画标记照常收集），**跳过浅检错**。
+        """
         for i, (kind, name, rel) in enumerate(self.models.entities):
             path = None
             for root in self.root_dirs:
@@ -1929,7 +2970,14 @@ class OpenBorPanel(QWidget):
             else:
                 try:
                     doc = EntityDoc(path)
-                    issues = validate_entity(doc, self.models, self.root_dirs)
+                    issues = ([] if quick else
+                              validate_entity(doc, self.models,
+                                              self.root_dirs))
+                    self._note_subs(doc)
+                    self._scan_meta[_norm_path(path)] = {
+                        "loads": self._doc_loads(doc),
+                        "marks": self._doc_anim_marks(doc),
+                    }
                     t = doc.header_get("type")
                     typ = (t[0].lower() if t and t[0] else "")
                 except Exception as ex:
@@ -1944,6 +2992,38 @@ class OpenBorPanel(QWidget):
             QApplication.processEvents()
 
     # ---------------- 实体列表 ----------------
+    def _note_subs(self, doc):
+        """记下这个实体 load 了谁，以及“它是被谁 load 的”反向关系。
+
+        只从已经解析好的 doc 里取 header 的 load 行（不额外读盘），
+        扫描时顺手累积；sub 标记的点击提示靠这份反向关系。
+        """
+        if doc is None:
+            return
+        try:
+            nm = doc.header_get("name")
+            loader = nm[0] if nm and nm[0] else \
+                os.path.splitext(os.path.basename(doc.path))[0]
+            for sub in self._doc_loads(doc):
+                key = str(sub).lower()
+                self._sub_names.add(key)
+                vals = self._sub_loaders.setdefault(key, [])
+                if loader not in vals:
+                    vals.append(loader)
+        except Exception:
+            pass
+
+    def _is_sub(self, name):
+        return (str(name or "").lower() in getattr(self, "_sub_names", set()))
+
+    def _sub_tip(self, name):
+        """sub 标记的点击提示：这个实体被哪些实体 load。"""
+        loaders = self._sub_loaders.get(str(name or "").lower(), [])
+        if loaders:
+            return "被这些实体 load：\n" + "\n".join("· " + x
+                                                   for x in loaders)
+        return "被别的实体 load（加载者暂未被扫描到）"
+
     def _ent_item(self, i):
         """按实体下标生成列表项（颜色反映错误/警告，UserRole 存下标）。"""
         name, path, issues = self.entities[i]
@@ -1956,9 +3036,307 @@ class OpenBorPanel(QWidget):
         elif warns:
             it.setBackground(WARN_BG)
             it.setForeground(WARN_FG)
-        it.setToolTip("\n".join(m for _, m, _ in issues) or "无问题")
+        # hover 提示**只给带 sub 标记的条目**：内容就是它被哪些实体 load。
+        # 以前这里还附带“有没有问题”，但那条信息看列表底色就够了，
+        # 弹出来反而盖住画面（有问题的条目底色已经是红的/黄的）。
+        if self._is_sub(name):
+            it.setData(Qt.UserRole + 1, True)     # 委托照这个画 sub
+            it.setToolTip(self._sub_tip(name))
+        else:
+            it.setToolTip("")
         it.setData(Qt.UserRole, i)
         return it
+
+    # ---------------- 列表右键菜单 ----------------
+    def _ent_ctx(self, pos):
+        """实体列表右键：删除 / 替换定义文件 / 在索引图编辑器打开。"""
+        it = self.ent_list.itemAt(pos)
+        if it is None:
+            return
+        i = it.data(Qt.UserRole)
+        if not isinstance(i, int) or not (0 <= i < len(self.entities)):
+            return
+        name = self.entities[i][0]
+        m = QMenu(self)
+        a_del = m.addAction(f"删除该实体（{name}）")
+        a_repl = m.addAction("替换实体定义文件…")
+        a_open = m.addAction("在索引图编辑器打开")
+        act = m.exec_(self.ent_list.viewport().mapToGlobal(pos))
+        if act is a_del:
+            self.del_entity(i)
+        elif act is a_repl:
+            self.replace_entity_file(i)
+        elif act is a_open:
+            self._open_in_sprite(self._entity_frame_paths(i), name)
+
+    def _anim_ctx(self, pos):
+        """动画列表右键：删除该动画 / 在索引图编辑器打开（这条动画的帧）。"""
+        it = self.anim_list.itemAt(pos)
+        if it is None:
+            return
+        row = self.anim_list.row(it)
+        if self.doc is None or row < 0:
+            return
+        a = self.doc.anims[row] if row < len(self.doc.anims) else None
+        if a is None:
+            return
+        m = QMenu(self)
+        a_del = m.addAction(f"删除该动画（{a.name}）")
+        a_open = m.addAction("在索引图编辑器打开")
+        act = m.exec_(self.anim_list.viewport().mapToGlobal(pos))
+        if act is a_del:
+            # del_anim 删的是“当前动画”，先把光标落到这一条上
+            self.anim_list.setCurrentRow(row)
+            self.del_anim()
+        elif act is a_open:
+            paths = self._anim_frame_paths(a)
+            title = f"{self._ent_name or ''} / {a.name}".strip(" /")
+            self._open_in_sprite(paths, title)
+
+    # ---- 帧图片收集（给「在索引图编辑器打开」） ----
+    def _anim_frame_paths(self, a):
+        """一条动画的帧图片绝对路径，按出现顺序；找不到的直接跳过。
+
+        连续重复的同一张图只留一张：OpenBOR 里“本帧没写图”就是接着用
+        上一帧的图（= 保持），平铺到时间轴时那只是一个停留，不是新帧。
+        """
+        out = []
+        for fr in a.frames():
+            rel = (fr.get("path") or "").strip()
+            if not rel or rel.lower() == "none":
+                continue
+            p = resolve_frame_path(self.root_dirs, rel)
+            if not p or not os.path.isfile(p):
+                continue                       # 找不到就忽略，不报错
+            if out and out[-1] == p:
+                continue
+            out.append(p)
+        return out
+
+    def _entity_frame_paths(self, i):
+        """一个实体的**所有动画**的帧图片，按动画 / 帧的出现顺序。"""
+        if not (0 <= i < len(self.entities)):
+            return []
+        _name, path, _issues = self.entities[i]
+        doc = None
+        if self.doc is not None and self.doc.path == path:
+            doc = self.doc                     # 已经装载的直接用，省一次解析
+        elif path and os.path.isfile(path):
+            try:
+                doc = EntityDoc(path)
+            except Exception:
+                doc = None
+        if doc is None:
+            return []
+        out = []
+        for a in doc.anims:
+            for p in self._anim_frame_paths(a):
+                if out and out[-1] == p:
+                    continue
+                out.append(p)
+        return out
+
+    def _open_in_sprite(self, paths, title=""):
+        """把帧图片交给主窗口的索引图编辑器（新开一条轨道平铺）。"""
+        if not paths:
+            QMessageBox.information(
+                self, "在索引图编辑器打开", "没找到可用的帧图片。")
+            return
+        w = self.window()
+        fn = getattr(w, "open_frames_in_sprite", None)
+        if fn is None:
+            QMessageBox.information(self, "在索引图编辑器打开",
+                                    "拿不到主窗口的索引图编辑器。")
+            return
+        fn(paths, title)
+
+    def del_entity_current(self):
+        """实体列表上方的「删除」按钮：删当前选中项（和右键菜单同流程）。"""
+        it = self.ent_list.currentItem()
+        i = it.data(Qt.UserRole) if it is not None else None
+        if not isinstance(i, int) or not (0 <= i < len(self.entities)):
+            QMessageBox.information(self, "删除实体",
+                                    "请先在列表里选中一个实体。")
+            return
+        self.del_entity(i)
+
+    def _remove_entity_folder(self, folder):
+        """深删除：删掉角色 txt 所在的整个文件夹（含所有子文件夹）。
+
+        安全闸：必须是当前 data 目录之内的具体子文件夹；不能是 data
+        根目录，也不能把别的实体一起删掉（同文件夹里有别的实体就拒绝）。
+        """
+        import shutil
+        folder = os.path.abspath(folder or "")
+        data = os.path.abspath(self.data_dir or "")
+        if not folder or not os.path.isdir(folder):
+            QMessageBox.warning(self, "深删除", "角色文件夹不存在，未删除。")
+            return False
+        if not data or os.path.normcase(folder) == os.path.normcase(data) \
+                or not os.path.normcase(folder).startswith(
+                    os.path.normcase(data) + os.sep):
+            QMessageBox.warning(
+                self, "深删除",
+                "这个文件夹不在当前 data 目录内（或者是 data 根目录本身），"
+                "为安全起见拒绝删除。")
+            return False
+        # 同一文件夹里还挂着别的实体 → 删整个文件夹会连累别人，拒绝
+        in_folder = [n for n, p, _ in self.entities
+                     if p and os.path.normcase(os.path.dirname(
+                         os.path.abspath(p))) == os.path.normcase(folder)]
+        if len(in_folder) > 1:
+            QMessageBox.warning(
+                self, "深删除",
+                "这个文件夹里还注册了 %d 个实体，删整个文件夹会连累它们。\n"
+                "请改用浅删除，或到文件管理器里手动处理。" % len(in_folder))
+            return False
+        try:
+            shutil.rmtree(folder)
+        except Exception as ex:
+            QMessageBox.warning(self, "深删除失败", str(ex))
+            return False
+        return True
+
+    def del_entity(self, i):
+        """删除实体：两级选择。
+
+        浅删除 = 只从 models.txt 摘掉注册行，实体 txt / 素材全保留。
+        深删除 = 浅删除 + 永久删掉角色 txt 所在文件夹（含所有子文件夹），
+                 有醒目的红色按钮与二次确认，且带目录安全闸。
+        列表上方按钮和右键菜单都走这里。
+        """
+        if not (0 <= i < len(self.entities)):
+            return
+        name, path, _issues = self.entities[i]
+        folder = os.path.dirname(os.path.abspath(path)) if path else ""
+        box = QMessageBox(self)
+        box.setWindowTitle(f"删除实体 {name}")
+        box.setIcon(QMessageBox.Warning)
+        box.setText(f"要怎么删除 “{name}”？\n\n"
+                    f"实体文件：{path or '（无）'}\n"
+                    f"所在文件夹：{folder or '（无）'}")
+        box.setInformativeText(
+            "浅删除：只从 models.txt 摘掉注册行，文件与素材全部保留。\n"
+            "⚠ 深删除：连同整个角色文件夹（含所有子文件夹）永久删除，"
+            "不可恢复，请慎重！")
+        b_soft = box.addButton("浅删除（仅 models.txt）",
+                               QMessageBox.AcceptRole)
+        b_hard = box.addButton("⚠ 深删除（连同文件夹）",
+                               QMessageBox.DestructiveRole)
+        b_cancel = box.addButton("取消", QMessageBox.RejectRole)
+        b_hard.setStyleSheet(
+            "QPushButton{color:#ffffff;background:#b3261e;font-weight:bold;"
+            "border:1px solid #8c1d16;border-radius:4px;padding:4px 10px;}"
+            "QPushButton:hover{background:#c8372a;}")
+        box.setDefaultButton(b_cancel)
+        box.exec_()
+        clicked = box.clickedButton()
+        if clicked is None or clicked is b_cancel:
+            return
+        deep = (clicked is b_hard)
+        if deep:
+            r = QMessageBox.warning(
+                self, "⚠ 慎重：深删除不可恢复",
+                f"即将永久删除整个角色文件夹及其所有子文件夹：\n\n"
+                f"{folder}\n\n"
+                "里面的实体 txt、帧图、音效、色表等全部素材都会消失，"
+                "此操作不能撤销。\n确定继续？",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if r != QMessageBox.Yes:
+                return
+            if not self._remove_entity_folder(folder):
+                return
+        if self.models is not None:
+            self.models.remove_entity(name)
+        if self.doc is not None and self.doc.path == path:
+            self.doc = None
+            self._loaded_path = None    # #150：当前条目被删，回滚基准作废
+            self.anim_idx = None
+            self.frame_idx = 0
+            self.dirty = False
+        del self.entities[i]
+        # 下标整体前移：类型表按新顺序重排（被删的那个丢掉）
+        old = self._ent_type
+        self._ent_type = {}
+        for k, v in old.items():
+            if k == i:
+                continue
+            self._ent_type[k - 1 if k > i else k] = v
+        self._rebuild_type_combo()
+        self._rebuild_ent_list()
+        if self.doc is None and self._ent_order:
+            if not self._load_entity_row(self._ent_order[0]):
+                self._refresh_all()
+        elif self.doc is None:
+            self._refresh_all()
+        self._write_scan_cache()
+        self._status_tip(
+            f"已深删除 {name}（角色文件夹一并移除）" if deep
+            else f"已把 {name} 从 models.txt 摘掉（文件保留）")
+
+    def replace_entity_file(self, i):
+        """右键「替换实体定义文件」：把某个实体的定义临时指向另一份 txt（#159）。
+
+        只改本次会话里 entities[] 的引用，**不写 models.txt、不搬动文件**：
+        这是调试 / 临时对比用的，点「刷新」重扫会回到 models.txt 的登记。
+        打开对话框的起始目录默认是当前 txt 所在目录。
+        """
+        if not (0 <= i < len(self.entities)):
+            return
+        name, old_path, _old_issues = self.entities[i]
+        start = (os.path.dirname(os.path.abspath(old_path))
+                 if old_path
+                 else (getattr(self, "data_dir", "") or
+                       getattr(self, "_last_dir", "") or ""))
+        path, _ = QFileDialog.getOpenFileName(
+            self, "替换实体定义文件（%s）" % name, start,
+            "TXT 文件 (*.txt);;所有文件 (*)")
+        if not path:
+            return
+        path = os.path.abspath(path)
+        # #150 同款：先解析成功再动任何状态，失败要彻底 no-op
+        try:
+            doc = EntityDoc(path)
+        except Exception as ex:
+            QMessageBox.warning(self, "解析失败", str(ex))
+            return
+        # 未保存的改动不能悄悄丢掉（纯文本模式的改动还没同步进 doc，
+        # 所以 dirty 与 _txt_modified() 都要看）
+        if self.dirty or (self._text_mode and self._txt_modified()):
+            r = QMessageBox.question(
+                self, "未保存修改",
+                "替换定义文件会丢弃当前未保存的修改，是否继续？")
+            if r != QMessageBox.Yes:
+                return
+        # ---- 实体表 + 扫描缓存（检错 / type / sub / A·f·S 标记）----
+        try:
+            issues = validate_entity(doc, self.models, self.root_dirs)
+        except Exception:
+            issues = []
+        self.entities[i] = (name, path, issues)
+        t = doc.header_get("type")
+        self._ent_type[i] = (t[0].lower() if t and t[0] else "")
+        try:
+            self._scan_meta[_norm_path(path)] = {
+                "loads": self._doc_loads(doc),
+                "marks": self._doc_anim_marks(doc),
+            }
+            self._note_subs(doc)
+            self._write_scan_cache()
+        except Exception:
+            pass                    # 缓存刷新失败不影响本次替换
+        # ---- 右侧全量刷新：动画列表 / 画布 / 时间轴 / 文本 ----
+        if not self._load_entity_row(i):
+            self._refresh_all()
+            return
+        self._rebuild_ent_list()    # 按 doc.path（新路径）自动选中并刷新标记
+        if self._text_mode or self._cmp_mode:
+            self._load_text_into_editor()
+            self.lbl_txt_dirty.setText("")
+            self._refresh_text_lists()
+        self._undo_reset()          # 换了文档，旧撤销栈作废
+        self._status_tip("已把「%s」的定义替换为 %s（仅本次会话）"
+                         % (name, path))
 
     def _rebuild_ent_list(self):
         """按当前排序方式与类别过滤重建实体列表；项里存实体下标（UserRole）。"""
@@ -1989,14 +3367,268 @@ class OpenBorPanel(QWidget):
         total = len(self.entities)
         shown = self.ent_list.count()
         f = getattr(self, "_type_filter", "") or ""
+        src = "（缓存）" if getattr(self, "_scan_source", "") == "缓存" else ""
         self.lbl_scan.setText(
-            f"共 {total} 个实体" if not f
-            else f"{f}：{shown} 个（共 {total} 个实体）")
+            f"共 {total} 个实体{src}" if not f
+            else f"{f}：{shown} 个（共 {total} 个实体{src}）")
+
+    # ---------------- 添加 / 新建实体（写 models.txt） ----------------
+    def _status_tip(self, msg):
+        w = self.window()
+        sb = w.statusBar() if hasattr(w, "statusBar") else None
+        if sb is not None:
+            sb.showMessage(msg, 4000)
+
+    def _ent_rel(self, path):
+        """绝对路径 → 相对 data 目录的 models.txt 写法（正斜杠）。
+        在 data 目录之外返回 None。"""
+        try:
+            rel = os.path.relpath(path, self.data_dir)
+        except ValueError:
+            return None
+        rel = rel.replace(os.sep, "/")
+        return None if rel.startswith("..") else rel
+
+    def _register_entity(self, name, path):
+        """实体 txt + models.txt 行都已就绪：加进列表、检错、选中它。"""
+        try:
+            doc = EntityDoc(path)
+            issues = validate_entity(doc, self.models, self.root_dirs)
+            self._note_subs(doc)
+            self._scan_meta[_norm_path(path)] = {
+                "loads": self._doc_loads(doc),
+                "marks": self._doc_anim_marks(doc),
+            }
+            t = doc.header_get("type")
+            typ = t[0].lower() if t and t[0] else ""
+        except Exception as ex:
+            issues = [(ERR, f"解析失败: {ex}", None)]
+            typ = ""
+        i = len(self.entities)
+        self.entities.append((name, path, issues))
+        self._ent_type[i] = typ
+        self._rebuild_type_combo()
+        self._rebuild_ent_list()
+        for r, k in enumerate(self._ent_order):
+            if k == i:
+                self.ent_list.setCurrentRow(r)     # 触发装载
+                break
+        self._write_scan_cache()       # models.txt / 实体列表变了，缓存同步
+        self._status_tip(f"已注册实体 {name}（models.txt 已写盘）")
+
+    def add_entity_file(self):
+        """添加实体：选已存在的 txt，读 name 字段，写进 models.txt。"""
+        if self.models is None or not self.data_dir:
+            QMessageBox.information(self, "添加实体", "先导入 data 目录。")
+            return
+        path, _ = QFileDialog.getOpenFileName(
+            self, "选择实体 txt", self.data_dir,
+            "实体 txt (*.txt);;所有文件 (*)")
+        if not path:
+            return
+        try:
+            doc = EntityDoc(path)
+        except Exception as ex:
+            QMessageBox.warning(self, "添加实体", f"读不了这个文件：{ex}")
+            return
+        nm = doc.header_get("name")
+        if not nm or not nm[0].strip():
+            QMessageBox.warning(
+                self, "添加实体",
+                "这个文件里没有 name 字段，已拒绝插入。\n"
+                "（models.txt 注册的实体必须有自己的名字）")
+            return
+        name = nm[0].strip()
+        if self.models.has_entity(name):
+            QMessageBox.information(self, "添加实体",
+                                    f"实体 {name} 已在 models.txt 里。")
+            return
+        rel = self._ent_rel(path)
+        if rel is None:
+            QMessageBox.warning(
+                self, "添加实体",
+                "这个文件不在 data 目录里，models.txt 里没法引用它。")
+            return
+        if not self.models.add_entity(name, rel):
+            QMessageBox.warning(self, "添加实体", "写入 models.txt 失败。")
+            return
+        self._register_entity(name, path)
+        # #167：添加实体同样是「文件导入形式创建」，静默跑一次浅 + 深检错
+        self.recheck_current_entity(path)
+
+    def new_entity_file(self):
+        """新建实体：起名字 → 选位置（可新建 / 也可选一个已有 txt）→ 注册。
+
+        #166：选中已有 txt 时按文件内 name 字段分流：
+          · 有 name 且与输入名大小写不敏感一致 → 不用确认，直接把原文件
+            载入为实体源码（绝不覆盖），并在 models.txt 里注册；
+          · name 不一致或没有 name → 三选一：① 硬用（记为错误并提醒改
+            name）② 空文档覆盖（提示风险）③ 返回文件选择界面重选。
+        #167：通过「选定已有 txt」创建完成后，静默跑一次浅 + 深检错。
+        """
+        if self.models is None or not self.data_dir:
+            QMessageBox.information(self, "新建实体", "先导入 data 目录。")
+            return
+        name, ok = QInputDialog.getText(
+            self, "新建实体", "实体名：", QLineEdit.Normal, "new_entity")
+        if not ok or not name.strip():
+            return
+        name = name.strip().split()[0]
+        if self.models.has_entity(name):
+            QMessageBox.information(self, "新建实体",
+                                    f"实体 {name} 已在 models.txt 里。")
+            return
+        ent_dir = os.path.join(self.data_dir, "entities")
+        if not os.path.isdir(ent_dir):
+            ent_dir = self.data_dir
+        imported = False
+        while True:
+            path, _ = QFileDialog.getSaveFileName(
+                self, "新建实体文件（也可直接选一个已有 txt）",
+                os.path.join(ent_dir, name + ".txt"),
+                "实体 txt (*.txt)",
+                options=QFileDialog.DontConfirmOverwrite)
+            if not path:
+                return
+            if not path.lower().endswith(".txt"):
+                path += ".txt"
+            rel = self._ent_rel(path)
+            if rel is None:
+                QMessageBox.warning(
+                    self, "新建实体",
+                    "文件必须在 data 目录里，models.txt 才引得到它。")
+                continue                  # ③ 语义：回到文件选择界面
+            if os.path.exists(path):
+                # ---- 已有 txt：按 name 字段分流（#166）----
+                try:
+                    old_doc = EntityDoc(path)
+                except Exception as ex:
+                    QMessageBox.warning(self, "新建实体",
+                                        f"读不了这个文件：{ex}")
+                    continue
+                nm = old_doc.header_get("name")
+                cur = " ".join(str(x) for x in nm).strip() if nm else ""
+                if cur and cur.lower() == name.lower():
+                    # 一致：不确认、不覆盖，直接载入原文件
+                    imported = True
+                    break
+                desc = (f"文件内 name 字段为 “{cur}”" if cur
+                        else "文件里没有 name 字段")
+                c = self._ask_three(
+                    "新建实体：name 不一致",
+                    f"{desc}，与你输入的实体名 “{name}” 不一致"
+                    "（大小写不敏感比较）。\n\n"
+                    "① 仍用这个文件：保留原内容直接注册，但「注册名与 "
+                    "name 不一致」会作为一条错误显示在检错报告中，"
+                    "你需要手动把 name 后面的取值改掉；\n"
+                    "② 用空文档覆盖：清空该文件全部内容（不可恢复），"
+                    "只写入一行 name；\n"
+                    "③ 返回文件选择界面重新选择。",
+                    "① 仍用这个文件（记为错误）",
+                    "② 用空文档覆盖（有风险）",
+                    "③ 重新选择文件")
+                if c == 2:
+                    continue              # 返回文件选择界面重新选择
+                if c == 1:
+                    r = QMessageBox.question(
+                        self, "新建实体：覆盖风险",
+                        f"⚠ 即将清空并覆盖：\n{path}\n\n"
+                        "该文件原有内容会被全部丢弃且不可恢复，"
+                        "确定要继续吗？",
+                        QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+                    if r != QMessageBox.Yes:
+                        continue
+                    try:
+                        with open(path, "w", encoding="utf-8") as fp:
+                            fp.write(f"name\t{name}\n")
+                    except Exception as ex:
+                        QMessageBox.warning(self, "新建实体",
+                                            f"覆盖文件失败：{ex}")
+                        return
+                    imported = False       # 覆盖＝新建，不算文件导入
+                    break
+                # c == 0：硬用原文件，记下注册名让清单实时报错
+                self._name_mismatch[_norm_path(path)] = name
+                imported = True
+                break
+            # ---- 路径不存在：在选定位置新建空 txt ----
+            try:
+                with open(path, "w", encoding="utf-8") as fp:
+                    fp.write(f"name\t{name}\n")
+            except Exception as ex:
+                QMessageBox.warning(self, "新建实体",
+                                    f"创建文件失败：{ex}")
+                return
+            break
+        if not self.models.add_entity(name, rel):
+            QMessageBox.warning(self, "新建实体", "写入 models.txt 失败。")
+            return
+        self._register_entity(name, path)
+        if imported:
+            # #167：文件导入形式创建 → 静默浅 + 深检错，不弹任何提示框
+            self.recheck_current_entity(path)
+
+    def import_mugen_character(self):
+        """导入 MUGEN 角色 -> 生成 OpenBOR 角色文件夹 -> 可选注册。
+
+        解析 / 解码 / 生成逻辑全在单独新增的 mugen_import.py 里，
+        这里只做 UI：开对话框、取结果、写 models.txt、刷新实体列表。
+        """
+        if not self.data_dir:
+            QMessageBox.information(
+                self, "导入 MUGEN 角色",
+                "先导入 data 目录，才知道该把角色文件夹放在哪儿。")
+            return
+        try:
+            import mugen_import as mi
+        except Exception as ex:
+            QMessageBox.warning(self, "导入 MUGEN 角色",
+                                "载入转换模块失败：%s" % ex)
+            return
+        dlg = mi.MugenImportDialog(self, self.data_dir)
+        if dlg.exec_() != QDialog.Accepted or not dlg.result:
+            return
+        name, txt = dlg.result
+        notes = []
+        registered = False
+        if dlg.opt.register and self.models is not None:
+            rel = self._ent_rel(txt)
+            if rel is None:
+                notes.append("生成的 txt 不在 data 目录里，models.txt "
+                             "未自动注册；请把角色文件夹搬进 chars/ 再注册。")
+            else:
+                mp = os.path.join(self.data_dir, "models.txt")
+                ok, changes = mi.register_in_models(
+                    mp, name, rel, dlg.models_requirements)
+                if not ok:
+                    notes.append("注册失败：" + "；".join(changes))
+                else:
+                    try:
+                        self.models.load(mp)   # 同步 limits，否则检错还用旧上限
+                    except Exception:
+                        pass
+                    registered = True
+                    if changes:
+                        notes.append("models.txt 已更新：\n  " +
+                                     "\n  ".join(changes))
+                    self.reload_folder()
+        tail = "\n".join(notes) if notes else (
+            "已在 models.txt 注册。" if registered else
+            "未勾选自动注册；如需使用，请把角色文件夹放进 data 目录"
+            "并在 models.txt 里加 load 行。")
+        QMessageBox.information(
+            self, "导入 MUGEN 角色",
+            "已生成角色 %s：\n%s\n\n%s" % (name, txt, tail))
 
     def _rebuild_type_combo(self):
-        """按扫出来的 type 重建过滤下拉（保留当前选择）。"""
+        """按扫出来的 type 重建过滤下拉（保留当前选择）。
+
+        顺序按 OpenBOR 里常用的那几类排：player → enemy → npc →
+        obstacle → item，其余（自定义 / 无）排在后面，按名字排。
+        """
         cur = getattr(self, "_type_filter", "") or ""
-        types = sorted({(t or "（无）") for t in self._ent_type.values()})
+        types = sorted({(t or "（无）") for t in self._ent_type.values()},
+                       key=lambda t: (_type_rank(t), ci_key(t)))
         self.cmb_type.blockSignals(True)
         self.cmb_type.clear()
         self.cmb_type.addItem("全部")
@@ -2035,7 +3667,7 @@ class OpenBorPanel(QWidget):
             if r != QMessageBox.Yes:
                 return
         keep = self.doc.path if self.doc else None
-        self.import_folder(d)
+        self.import_folder(d, use_cache=False)   # 手动刷新 = 强制重扫
         self._rebuild_type_combo()
         self._apply_type_filter()
         if keep is not None:
@@ -2055,63 +3687,140 @@ class OpenBorPanel(QWidget):
             f"共 {n} 个实体（{'字典序' if self._sort_alpha else '文件顺序'}）")
 
     def deep_check(self):
-        """深度检错：文件引用存在性 + @cmd 函数来源解析（较慢）。"""
+        """深度检错：文件引用 + @cmd 函数来源（手册预设 / 脚本链定义）。"""
         if not self.entities:
             QMessageBox.information(self, "深度检错", "还没导入实体。")
             return
+        was_quick = bool(getattr(self, "_quick_import", False))
         r = QMessageBox.question(
             self, "深度检错",
             "逐个实体检查：\n"
-            "① 引用的图片是否存在（缺失＝错误）\n"
-            "② 引用的音频是否存在（缺失＝警告）\n"
-            "③ @cmd 调用的函数能否在内置函数或实体脚本（含 #include\n"
-            "　 递归子脚本）里找到（找不到＝错误）\n\n"
-            "实体较多时较慢，是否继续？",
-            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            "① 图片存在性\n"
+            "② 音频存在性\n"
+            "③ 函数存在性\n"
+            "实体较多时较慢，是否继续？"
+            + ("\n\n● 上次是快速导入，本次会连「浅检错」一起补做。"
+               if was_quick else ""),
+            # #163：用户主动点了「深度检错」按钮，默认就应是「是」。以前
+            # 默认是「否」，点完按钮顺手回车会直接取消，看着像没反应。
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
         if r != QMessageBox.Yes:
             return
+        # #163：深检期间禁止重扫插进来（processEvents 会放行启动自动载入）
+        self._deep_running = True
         n = len(self.entities)
-        self.progress.setVisible(True)
-        self.progress.setRange(0, n)
-        nerr = nwarn = 0
-        for k in range(n):
-            name, path, _ = self.entities[k]
-            if path is None:
+        try:
+            self.progress.setVisible(True)
+            self.progress.setRange(0, n)
+            nerr = nwarn = 0
+            for k in range(n):
+                name, path, _ = self.entities[k]
+                if path is None:
+                    self.progress.setValue(k + 1)
+                    continue
+                try:
+                    doc = EntityDoc(path)
+                    # deep=True 本身已包含浅检错（Header / 动画编号 / 重复…），
+                    # 所以快速导入跳过的那部分在这里自然一起补上。
+                    issues = validate_entity(doc, self.models, self.root_dirs,
+                                              deep=True) \
+                        + deep_validate(doc, self.root_dirs, self.models)
+                except Exception as ex:
+                    issues = [(ERR, f"深度检错失败: {ex}", None)]
+                self.entities[k] = (name, path, issues)
+                # #163：留一份快照给问题清单用（_refresh_all 会用浅检错覆盖
+                # _cur_issues，不存下来就永远显示不到界面上）
+                self._deep_issues[_norm_path(path)] = (_file_fp(path),
+                                                       list(issues))
+                nerr += sum(1 for s, _, _ in issues if s == ERR)
+                nwarn += sum(1 for s, _, _ in issues if s == WARN)
                 self.progress.setValue(k + 1)
-                continue
+                QApplication.processEvents()
+            self.progress.setVisible(False)
+            self._deep_done = True
+            self._rebuild_ent_list()
+            # _refresh_all() 会自己把 _deep_issues 快照并进问题清单（#163），
+            # 这里不要再手动写 _cur_issues，写了也会被浅检错冲掉。
+            self._refresh_all()
+            # 深度检错（deep=True）已经把快速导入跳过的浅检错一起补做完了，
+            # 标记要清掉并同步进缓存，否则下次导入还会提示「上次是快速导入」、
+            # 且缓存里写着 quick 会让同目录重新扫一遍。
+            self._quick_import = False
+            self._write_scan_cache()       # 深度检错的结果也进缓存
+            self.lbl_scan.setText(
+                f"共 {n} 个实体　深度检错：❌ {nerr} / ⚠️ {nwarn}")
+            QMessageBox.information(
+                self, "深度检错完成",
+                f"共 {n} 个实体：错误 {nerr} / 警告 {nwarn}。")
+        finally:
+            self._deep_running = False
+
+    def recheck_current_entity(self, path=None, silent=True):
+        """#167/#168：单独给一个实体做一次「浅检错 + 深度检错」。
+
+        静默完成（不弹任何提示框），结果**整份替换**该实体的深度快照，
+        再由 _refresh_all → _issues_for_display 重算问题清单，因此问题
+        变多或变少都会即时反映。两个「重新检错」按钮、以及「文件导入
+        形式创建实体后」的静默检错都走这里。
+        """
+        doc = self.doc
+        if path and (doc is None or
+                     _norm_path(doc.path or "") != _norm_path(path)):
             try:
                 doc = EntityDoc(path)
-                issues = validate_entity(doc, self.models, self.root_dirs) \
-                    + deep_validate(doc, self.root_dirs, self.models)
-            except Exception as ex:
-                issues = [(ERR, f"深度检错失败: {ex}", None)]
-            self.entities[k] = (name, path, issues)
-            nerr += sum(1 for s, _, _ in issues if s == ERR)
-            nwarn += sum(1 for s, _, _ in issues if s == WARN)
-            self.progress.setValue(k + 1)
-            QApplication.processEvents()
-        self.progress.setVisible(False)
+            except Exception:
+                doc = None
+        if doc is None or not doc.path or not os.path.isfile(doc.path):
+            if not silent:
+                self._status_tip("当前没有可检错的实体")
+            return []
+        key = _norm_path(doc.path)
+        try:
+            # deep=True 本身已含浅检错（Header / 动画名编号 / 必备动画 /
+            # 帧图…），deep_validate 再补 @cmd 函数来源、脚本 include 链、
+            # 音频引用等 —— 合起来就是一次完整的「浅 + 深」。
+            issues = (validate_entity(doc, self.models, self.root_dirs,
+                                      deep=True)
+                      + deep_validate(doc, self.root_dirs, self.models))
+        except Exception as ex:
+            issues = [(ERR, f"检错失败: {ex}", None)]
+        # 整份替换而不是累加，指纹跟随当前文件；问题增减都能体现。
+        self._deep_issues[key] = (_file_fp(doc.path), list(issues))
+        for k, (n, p, _old) in enumerate(self.entities):
+            if p and _norm_path(p) == key:
+                self.entities[k] = (n, p, issues)
+                break
         self._deep_done = True
-        self._rebuild_ent_list()
-        if self.doc is not None:
-            for nm, p, issues in self.entities:
-                if p == self.doc.path:
-                    self._cur_issues = issues
-                    break
-        self._refresh_all()
-        self.lbl_scan.setText(
-            f"共 {n} 个实体　深度检错：❌ {nerr} / ⚠️ {nwarn}")
-        QMessageBox.information(
-            self, "深度检错完成",
-            f"共 {n} 个实体：错误 {nerr} / 警告 {nwarn}。")
+        self._write_scan_cache()
+        if self.doc is not None and \
+                _norm_path(self.doc.path or "") == key:
+            self._refresh_all()
+        else:
+            # 检的是别的实体（如刚注册完还没切过去）：只更新问题清单，
+            # 不动动画列表 / 画布，避免把当前编辑状态冲掉。
+            self._cur_issues = self._issues_for_display(doc)
+            self._show_issues(self._cur_issues)
+        return issues
 
     # ---------------- 实体选择 ----------------
-    def _revert_entity_row(self):
+    def _revert_entity_row(self, path=None):
+        """把实体列表选中项恢复到切换前的那一条（#150）。
+
+        基准用 _loaded_path 而不是 self.doc.path：切换失败 / 放弃修改时
+        self.doc 可能仍是旧对象、甚至被清空，只有最后一次成功装载的路径
+        才代表「当前真正打开的条目」。
+        """
+        if path is None:
+            path = self._loaded_path
         self.ent_list.blockSignals(True)
         try:
-            p = self.doc.path if self.doc else None
             for r, i in enumerate(self._ent_order):
-                if self.entities[i][1] == p:
+                # #157：点「刷新」时 entities 会先被清空、_ent_order 才重建，
+                # 这中间列表信号若滚进来，旧下标就会越界。跳过无效下标，
+                # 刷新过程本身就是一次合法的「无当前条目」状态。
+                if not (0 <= i < len(self.entities)):
+                    continue
+                if self.entities[i][1] == path:
                     self.ent_list.setCurrentRow(r)
                     break
         finally:
@@ -2137,6 +3846,8 @@ class OpenBorPanel(QWidget):
 
     def _on_entity_selected(self, row):
         if not (0 <= row < len(self._ent_order)):
+            # #150：选中被清空（如列表重建）时也维持原条目
+            self._revert_entity_row()
             return
         idx = self._ent_order[row]
         if self._text_mode:
@@ -2163,7 +3874,9 @@ class OpenBorPanel(QWidget):
             if r != QMessageBox.Yes:
                 self._revert_entity_row()
                 return
-        self._load_entity_row(idx)
+        # #150：装载失败（无路径 / 解析失败）也要把列表选中退回原条目
+        if not self._load_entity_row(idx):
+            self._revert_entity_row()
 
     @staticmethod
     def _default_anim_index(doc):
@@ -2176,27 +3889,25 @@ class OpenBorPanel(QWidget):
         return 0
 
     def _load_entity_row(self, idx):
-        """装载第 idx 个实体（不含“未保存”提示，供选择 / 撤回共用）。"""
+        """装载第 idx 个实体（不含“未保存”提示，供选择 / 撤回共用）。
+
+        返回是否成功。无路径 / 解析失败时保持当前文档与状态不变，由调用方
+        回滚列表选中（#150）—— 切换失败应当是彻底的 no-op，不能出现
+        「列表选中了新条目、内容却空了」的错位。
+        """
         name, path, issues = self.entities[idx]
+        if path is None:
+            return False
+        try:
+            doc = EntityDoc(path)
+        except Exception as ex:
+            QMessageBox.warning(self, "解析失败", str(ex))
+            return False
         self._ent_name = name
         self._cur_issues = issues
         self.stop_play()
-        if path is None:
-            self.doc = None
-            self.anim_idx = None
-            self.frame_idx = 0
-            self.dirty = False
-            self._refresh_all()
-            self._undo_rebase()
-            return
-        try:
-            self.doc = EntityDoc(path)
-        except Exception as ex:
-            QMessageBox.warning(self, "解析失败", str(ex))
-            self.doc = None
-            self._refresh_all()
-            self._undo_rebase()
-            return
+        self.doc = doc
+        self._loaded_path = path
         self.anim_idx = self._default_anim_index(self.doc)
         self.frame_idx = 0
         self.dirty = False
@@ -2206,6 +3917,7 @@ class OpenBorPanel(QWidget):
         self._undo_rebase()
         if self._cmp_mode:
             self._load_text_into_editor()
+        return True
 
     # ---------------- 刷新 ----------------
     def _show_issues(self, issues, none_text="✅ 无问题"):
@@ -2215,6 +3927,56 @@ class OpenBorPanel(QWidget):
                                 % _esc(none_text))
             return
         self.issues.setHtml("".join(_sev_html(s, m) for s, m, _ in issues))
+
+    def _merge_deep_issues(self, doc, shallow):
+        """#163：把手动深度检错的结果并进实时浅检错结果。
+
+        deep_check() 把结果写进 self.entities 后马上调 _refresh_all()，
+        而 _refresh_all() 以前会用 validate_entity() 重新算一遍浅检错并
+        覆盖 _cur_issues —— 深度检错独有的错误（例如 @cmd 函数找不到
+        定义）根本进不了问题清单，于是「点了深度检错却看不到结果」。
+
+        深度结果按规范化路径存成会话内快照；文件 mtime/size 一变就自动
+        作废，避免改完实体后清单里还挂着旧错误。
+        """
+        key = _norm_path(doc.path)
+        rec = self._deep_issues.get(key)
+        if not rec:
+            return shallow
+        fp, deep = rec
+        if fp != _file_fp(doc.path):
+            self._deep_issues.pop(key, None)
+            return shallow
+        out = list(shallow)
+        seen = set(out)
+        for it in deep:
+            if it not in seen:
+                seen.add(it)
+                out.append(it)
+        return out
+
+    def _issues_for_display(self, doc):
+        """问题清单用：实时浅检错 + 仍有效的深度额外项 + name 不一致。"""
+        try:
+            shallow = validate_entity(doc, self.models, self.root_dirs)
+        except Exception as ex:
+            shallow = [(ERR, f"校验失败: {ex}", None)]
+        out = self._merge_deep_issues(doc, shallow)
+        # #166：硬用「注册名与文件内 name 不一致」的已有 txt 时，这条错误
+        # 由显示链路实时追加，绝不写进 entities / _deep_issues 快照
+        # （否则就会被浅检错覆盖 —— 用户特别叮嘱别再出 #163 那种事）。
+        # 用户手动把 name 改成注册名后比较自动不成立，错误自然消失。
+        want = self._name_mismatch.get(_norm_path(doc.path))
+        if want:
+            nm = doc.header_get("name")
+            cur = " ".join(str(x) for x in nm).strip() if nm else ""
+            if cur.lower() != want.lower():
+                out = list(out) + [(ERR,
+                    f"models.txt 注册的实体名 “{want}” 与该文件内 name "
+                    f"字段 “{cur or '（缺少）'}” 不一致：请把 name 后面的"
+                    f"取值手动改成 “{want}”",
+                    ("header", "name"))]
+        return out
 
     @staticmethod
     def _has_atk_box(args):
@@ -2232,20 +3994,14 @@ class OpenBorPanel(QWidget):
         headers: [(字段名, 值, 行号)]
         """
         lines = self.txt_edit.toPlainText().splitlines()
+        # #165：script / end_script 全局配对（行内标记、状态跨 anim 延续）
+        scr_flags = script_line_flags(lines)
         anims, headers = [], []
         cur = None
         cur_atk = cur_scr = False
-        in_script = False
         for i, raw in enumerate(lines):
             low = raw.strip().lower()
-            tk = low.split()
-            if in_script:
-                if tk and is_script_end(tk[0]):
-                    in_script = False
-                continue
-            # 块开头：@script，或 script @script（整块是 script 字段的值）
-            if tk and is_script_start(tk[0], tk[1:]):
-                in_script = True
+            if scr_flags[i]:
                 if cur is not None:
                     cur_scr = True
                 continue
@@ -2296,6 +4052,9 @@ class OpenBorPanel(QWidget):
         self.lbl_dirty.setText("● 未保存" if self.dirty else "")
         if self._text_mode and doc is not None:
             self._refresh_text_lists()
+            # #163：文本 / 对照模式也不能漏掉深度检错结果
+            self._cur_issues = self._issues_for_display(doc)
+            self._show_issues(self._cur_issues)
             return
         if doc is None:
             if self._ent_name:
@@ -2310,6 +4069,7 @@ class OpenBorPanel(QWidget):
             self.canvas.show_frame(None, None)
             self.timeline.set_attack_enabled(False)
             self.timeline.update()
+            self.btn_slam.setEnabled(False)
             self._refresh_frame_ui()
             return
         name = doc.header_get("name")
@@ -2317,10 +4077,8 @@ class OpenBorPanel(QWidget):
             f"<b>{name[0] if name else '（缺）'}　</b>"
             f"<b>({os.path.basename(doc.path)})</b>"
             )
-        try:
-            issues = validate_entity(doc, self.models, self.root_dirs)
-        except Exception as ex:
-            issues = [(ERR, f"校验失败: {ex}", None)]
+        # #163：实时浅检错 + 最近一次深度检错多出来的项，一起进问题清单
+        issues = self._issues_for_display(doc)
         self._cur_issues = issues
         # 每校验一次就同步一次实体列表行色，否则“问题栏已无问题、
         # 列表还高亮”会一直挂着。
@@ -2350,6 +4108,8 @@ class OpenBorPanel(QWidget):
                 marks += "A"
             if any(fr.get("script") or fr.get("atcmd") for fr in frames):
                 marks += "f"
+            if anim_is_slam(a):
+                marks += "S"
             it.setData(Qt.UserRole, marks)
             self.anim_list.addItem(it)
         if self.anim_idx is not None and 0 <= self.anim_idx < len(doc.anims):
@@ -2391,15 +4151,15 @@ class OpenBorPanel(QWidget):
         a = self.current_anim()
         if a is None:
             return out
-        in_script = False
-        for ln in a.lines:
-            low = ln.raw.strip().lower()
-            if in_script:                       # 脚本内容不参与标记解析
-                if low.startswith("@end_script"):
-                    in_script = False
-                continue
-            if low.startswith("@script"):
-                in_script = True
+        # #165：全局配对结果由 EntityDoc 填在 a.script_flags；手工构造的
+        # Anim 退回按本动画片段算一次。脚本内容一律不参与标记解析。
+        # 编辑器增删过行（CmdField 会 insert / del a.lines）时长度会对不上，
+        # 必须按当前片段重算，否则 flags[i] 直接抛 IndexError。
+        flags = getattr(a, "script_flags", None)
+        if flags is None or len(flags) != len(a.lines):
+            flags = script_line_flags([ln.raw for ln in a.lines])
+        for i, ln in enumerate(a.lines):
+            if i < len(flags) and flags[i]:
                 continue
             c, args = ln.cmd(), ln.args()
             if c in ("jumpframe", "dropframe", "landframe") and args:
@@ -2434,6 +4194,14 @@ class OpenBorPanel(QWidget):
             if len(self._sim_imgs) > 400:
                 self._sim_imgs.clear()
         return img
+
+    def entity_type(self, name):
+        """按名字查实体 type（player / enemy / obstacle …）；查不到返回 ""。"""
+        key = (name or "").lower()
+        for i, ent in enumerate(self.entities):
+            if (ent[0] or "").lower() == key:
+                return (self._ent_type.get(i) or "").lower()
+        return ""
 
     def _entity_doc(self, name):
         """按名字在已导入的实体里找 txt 并解析（带缓存）。"""
@@ -2671,7 +4439,7 @@ class OpenBorPanel(QWidget):
             _dmwarns = []
             # 回写期间屏蔽信号：不然延时提交控件会把回写的值记成
             # “用户改值”，定时器一响就写回文档（“没动过却提示未保存”）
-            with blocked(*self._dm_widgets):
+            with blocked(*self._dm_widgets, *self._dm_leg_widgets):
                 if legacy:
                     self._dm_fill_legacy(
                         (fr["drawmethod"] or []) if has else [], _dmwarns)
@@ -2720,6 +4488,8 @@ class OpenBorPanel(QWidget):
         self.timeline.ensure_visible(self.frame_idx)
         self.timeline.set_attack_enabled(anim_has_attack(a))
         self.timeline.update()
+        slam = bool(a is not None and anim_is_slam(a))
+        self.btn_slam.setEnabled(slam)
 
     def _on_anim_selected(self, row):
         if self.doc is None or row < 0:
@@ -3104,23 +4874,62 @@ class OpenBorPanel(QWidget):
             self._dm_set_row(sub, vals, warns)
 
     def _dm_fill_legacy(self, dm, warns):
-        """老写法（10 个整数）→ 控件；scale / shiftx 按 256=100% 换算。"""
+        """老写法（10 个整数）→ 老写法控件页；scale / shiftx 按 256=100% 换算。
+
+        超出控件合法范围的值被夹取并记进 warns（保存时会被改写成夹取值）。
+        """
         a = [str(x) for x in (dm or [])] + ["0"] * 10
-        self._dm_set_row("scale", [a[0], a[1]], warns, div=256.0)
-        self._dm_set_row("flipx", ["1" if _to_int(a[2]) else "0"], warns)
-        self._dm_set_row("flipy", ["1" if _to_int(a[3]) else "0"], warns)
-        self._dm_set_row("shiftx", [a[4]], warns, div=256.0)
-        self._dm_set_row("alpha", [a[5]], warns)
-        self._dm_set_row("remap", [a[6]], warns)
-        self._dm_set_row("fillcolor", [a[7]], warns)
-        self._dm_set_row("rotate", [a[8]], warns)
-        self._dm_set_row("fliprotate",
-                         ["1" if _to_int(a[9]) else "0"], warns)
-        # 老写法里没有的子命令：清成默认（未启用）
-        for sub in ("scalex", "scaley", "tintcolor", "tintmode",
-                    "channel", "channelr", "channelg", "channelb",
-                    "clip", "clipx", "clipy", "clipw", "cliph"):
-            self._dm_set_row(sub, None, warns)
+
+        def set_num(key, raw, lo, hi, div=1.0):
+            want = self._to_f(raw) / div
+            v = max(lo, min(hi, want))
+            if abs(v - want) > 1e-9:
+                warns.append("%s %g 超出 %g~%g（按 %g 显示）"
+                             % (key, want, lo, hi, v))
+            self._dm_leg[key].setValue(v)
+
+        set_num("scale_x", a[0], -8.0, 8.0, div=256.0)
+        set_num("scale_y", a[1], -8.0, 8.0, div=256.0)
+        self._dm_leg["flipx"].setChecked(bool(_to_int(a[2])))
+        self._dm_leg["flipy"].setChecked(bool(_to_int(a[3])))
+        set_num("shiftx", a[4], -8.0, 8.0, div=256.0)
+        al = _to_int(a[5])
+        if not 0 <= al <= 6:
+            warns.append("alpha %d 超出 0~6（按 0 显示）" % al)
+            al = 0
+        self._dm_leg["alpha"].setCurrentIndex(al)
+        set_num("remap", a[6], 0, 255)
+        set_num("fillcolor", a[7], 0, 255)
+        set_num("rotate", a[8], 0, 359)
+        self._dm_leg["fliprotate"].setChecked(bool(_to_int(a[9])))
+
+    @staticmethod
+    def _dm_map_from_legacy(dm):
+        """老写法 10 个整数 → 新写法的 dm_map（用于切换写法时搬值）。"""
+        a = [str(x) for x in (dm or [])] + ["0"] * 10
+        m = {}
+        sx, sy = _to_int(a[0]) / 256.0, _to_int(a[1]) / 256.0
+        if abs(sx - 1.0) > 1e-9 or abs(sy - 1.0) > 1e-9:
+            m["scale"] = ["%g" % sx, "%g" % sy]
+        if _to_int(a[2]):
+            m["flipx"] = ["1"]
+        if _to_int(a[3]):
+            m["flipy"] = ["1"]
+        sh = _to_int(a[4]) / 256.0
+        if abs(sh) > 1e-9:
+            m["shiftx"] = ["%g" % sh]
+        if _to_int(a[5]):
+            m["alpha"] = [str(_to_int(a[5]))]
+        if _to_int(a[6]):
+            m["remap"] = [str(_to_int(a[6]))]
+        if _to_int(a[7]):
+            m["fillcolor"] = [str(_to_int(a[7]))]
+        rot = _to_int(a[8]) % 360
+        if rot:
+            m["rotate"] = [str(rot)]
+        if _to_int(a[9]):
+            m["fliprotate"] = ["1"]
+        return m
 
     def _dm_set_row(self, sub, vals, warns, div=1.0):
         """把控件设成文件里的值（div=256 时整数换算成倍数显示）。
@@ -3217,7 +5026,23 @@ class OpenBorPanel(QWidget):
         return ctrls[k].value()
 
     def _dm_legacy_args(self):
-        """按当前控件生成老写法的 10 个整数（scale / shiftx 以 256=100%）。"""
+        """按老写法控件页生成 10 个整数（scale / shiftx 以 256=100%）。"""
+        sx = self._dm_leg["scale_x"].value()
+        sy = self._dm_leg["scale_y"].value()
+        sh = self._dm_leg["shiftx"].value()
+        alpha = self._dm_leg["alpha"].currentIndex()
+        remap = int(self._dm_leg["remap"].value())
+        fill = int(self._dm_leg["fillcolor"].value())
+        rot = int(self._dm_leg["rotate"].value()) % 360
+        return [str(int(round(sx * 256))), str(int(round(sy * 256))),
+                "1" if self._dm_leg["flipx"].isChecked() else "0",
+                "1" if self._dm_leg["flipy"].isChecked() else "0",
+                str(int(round(sh * 256))),
+                str(alpha), str(remap), str(fill), str(rot),
+                "1" if self._dm_leg["fliprotate"].isChecked() else "0"]
+
+    def _dm_args_from_new_widgets(self):
+        """按子命令控件页折算出老写法的 10 个整数（切换写法时搬值用）。"""
         sx = self._dm_val("scale", 0)
         sy = self._dm_val("scale", 1)
         if sx is None:
@@ -3297,7 +5122,15 @@ class OpenBorPanel(QWidget):
 
     def _dm_mode_look(self):
         self.btn_dm_mode.setText("写法：子命令" if self._dm_new
-                                 else "写法：一串数")
+                                 else "写法：传统模式")
+        # 两套控件只显示当前写法的那一套
+        self._dm_stack.setCurrentIndex(0 if self._dm_new else 1)
+        # QStackedWidget 的 sizeHint 恒取各页最大值（StackOne 管不到它），
+        # 直接把最大高度压成当前页的高度：传统模式只有一行，组随之变矮
+        h = self._dm_stack.currentWidget().sizeHint().height()
+        if h > 0:
+            self._dm_stack.setMaximumHeight(h + 2)
+        self._dm_stack.updateGeometry()
 
     def _dm_mode_clicked(self):
         """切换 drawmethod 写法；本帧已有另一种写法时先确认覆盖。"""
@@ -3313,17 +5146,27 @@ class OpenBorPanel(QWidget):
             if (want_new and has_leg) or (not want_new and has_new):
                 r = QMessageBox.question(
                     self, "切换 drawmethod 写法",
-                    f"本帧已有{'老写法（一串数）' if has_leg else '新写法（子命令）'}"
-                    f"的 drawmethod，共 {len(own)} 行。\n\n"
+                    f"本帧已有{'传统模式（一整行数）' if has_leg else '子命令'}"
+                    f"写法的 drawmethod，共 {len(own)} 行。\n\n"
                     f"切换后这些行会被**删除**，并按"
-                    f"{'子命令' if want_new else '一串数'}写法重写当前设置。\n"
+                    f"{'子命令' if want_new else '传统模式'}写法重写当前设置。\n"
                     f"是否继续？")
                 if r != QMessageBox.Yes:
                     return
+        # 把当前那套控件的值搬到目标控件页：两套控件互不相同，
+        # 切换后屏幕上的设置要保持不变（涉及覆盖时上面已确认过）
+        if want_new:
+            m = self._dm_map_from_legacy(self._dm_legacy_args())
+            with blocked(*self._dm_widgets):
+                self._dm_fill_new(m, [])
+        else:
+            args = self._dm_args_from_new_widgets()
+            with blocked(*self._dm_leg_widgets):
+                self._dm_fill_legacy(args, [])
         self._dm_new = want_new
         self._dm_mode_look()
         if own:
-            # 确认过覆盖了：把当前控件的值按新写法重写（旧行全删）
+            # 确认过覆盖了：把当前设置按新写法重写（旧行全删）
             if want_new:
                 self._replace_frame_dm(self._dm_new_lines())
             else:
@@ -3394,6 +5237,18 @@ class OpenBorPanel(QWidget):
         return rel.replace(os.sep, "/")
 
     # ---------------- 帧操作 ----------------
+    def _img_dir(self):
+        """图片选择框的起始目录：记住上次（最近的一次）在哪选的，
+        没有记忆才退回 data 目录。"""
+        d = self._last_img_dir
+        if d and os.path.isdir(d):
+            return d
+        return self.data_dir or ""
+
+    def _remember_img_dir(self, path):
+        self._last_img_dir = os.path.dirname(os.path.abspath(path))
+        self._save_pref("last_img_dir", self._last_img_dir)
+
     def _frame_block(self, a, frame_entry):
         fi = frame_entry["line_idx"]
         prev = -1
@@ -3404,23 +5259,28 @@ class OpenBorPanel(QWidget):
         return prev + 1, fi
 
     def add_frame(self):
+        """添加帧：可以多选图片，每张图按选择顺序插在当前帧后面。"""
         a = self.current_anim()
         if a is None or not self._guard_edit():
             return
-        path, _ = QFileDialog.getOpenFileName(
-            self, "选择帧图片", self.data_dir or "",
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, "选择帧图片（可多选）", self._img_dir(),
             "图片 (*.gif *.bmp *.pcx *.png)")
-        if not path:
+        if not paths:
             return
-        rel = self._rel_path(path)
+        self._remember_img_dir(paths[-1])
         frames = a.frames()
-        if frames:
-            s, e = self._frame_block(a, frames[self.frame_idx])
-            a.lines.insert(e + 1, Line(canon_line("frame", [rel], True)))
-        else:
-            a.lines.append(Line(canon_line("frame", [rel], True)))
+        ins = (self._frame_block(a, frames[self.frame_idx])[1] + 1
+               if frames else len(a.lines))
+        for k, p in enumerate(paths):
+            a.lines.insert(ins + k, Line(canon_line("frame",
+                                                    [self._rel_path(p)],
+                                                    True)))
         self._mark_dirty()
-        self.frame_idx = min(self.frame_idx + 1, len(a.frames()) - 1)
+        n = len(a.frames())
+        self.frame_idx = min(
+            (self.frame_idx + len(paths) if frames else len(paths) - 1),
+            max(0, n - 1))
         self._refresh_frame_ui()
 
     def del_frame(self):
@@ -3434,16 +5294,84 @@ class OpenBorPanel(QWidget):
         self.frame_idx = max(0, min(self.frame_idx, n - 1))
         self._refresh_frame_ui()
 
+    def move_frame(self, src, dst):
+        """时间轴上把第 src 帧拖到第 dst 位（pop + insert 语义）。
+
+        帧上方（上一帧 frame 行之后）定义了帧级设置时弹确认框：
+        - 让后帧继承设置：只移动 frame 行本身（设置留在原位，
+          归后一帧）；
+        - 设置跟随帧移动（⚠ 慎重）：整块（设置 + frame 行）一起搬。
+        """
+        a = self.current_anim()
+        if a is None or not self._guard_edit():
+            return
+        frames = a.frames()
+        n = len(frames)
+        if not (0 <= src < n):
+            return
+        dst = max(0, min(dst, n - 1))
+        if dst == src:
+            return
+        fr = frames[src]
+        fi = fr["line_idx"]
+        b0, _fe = self._frame_block(a, fr)
+        has_set = bool(fr.get("atcmd") or fr.get("script")
+                       or any(a.lines[k].cmd() for k in range(b0, fi)))
+        move_all = True
+        if has_set:
+            box = QMessageBox(self)
+            box.setWindowTitle("移动帧")
+            box.setIcon(QMessageBox.Question)
+            box.setText(
+                f"第 {src} 帧上方定义了帧级设置"
+                "（delay / offset / bbox / attack / drawmethod / sound …），\n"
+                "动画 Header 里的东西不受影响。\n\n"
+                "把这帧拖到新位置时，这些设置怎么处理？")
+            b_inherit = box.addButton("让后帧继承设置",
+                                      QMessageBox.AcceptRole)
+            b_follow = box.addButton("⚠ 设置跟随帧移动",
+                                     QMessageBox.DestructiveRole)
+            box.addButton("取消", QMessageBox.RejectRole)
+            box.setDefaultButton(b_inherit)
+            box.exec_()
+            clicked = box.clickedButton()
+            if clicked not in (b_inherit, b_follow):
+                return
+            move_all = clicked is b_follow
+        if move_all:
+            seg = a.lines[b0:fi + 1]
+            del a.lines[b0:fi + 1]
+        else:
+            seg = [a.lines[fi]]
+            del a.lines[fi]
+        # 目标位：pop 掉之后再算第 dst 帧的块首（插到它前面）；
+        # dst 落在末尾时就插到最后一帧的 frame 行之后
+        frames2 = a.frames()
+        if not frames2:
+            ins = len(a.lines)
+        elif dst >= len(frames2):
+            ins = frames2[-1]["line_idx"] + 1
+        else:
+            ins = self._frame_block(a, frames2[dst])[0]
+        for k, ln in enumerate(seg):
+            a.lines.insert(ins + k, ln)
+        self._mark_dirty()
+        self.frame_idx = dst
+        self._refresh_frame_ui()
+        self._status_tip(f"帧已移到第 {dst} 位（Ctrl+Z 可撤销）")
+
     def replace_frame(self):
+        """替换帧图片：只换一张（双击时间轴上的帧也是这个操作）。"""
         a = self.current_anim()
         fr = self.current_frame_info()
         if a is None or fr is None or not self._guard_edit():
             return
         path, _ = QFileDialog.getOpenFileName(
-            self, "替换帧图片", self.data_dir or "",
+            self, "替换帧图片（单选）", self._img_dir(),
             "图片 (*.gif *.bmp *.pcx *.png)")
         if not path:
             return
+        self._remember_img_dir(path)
         a.lines[fr["line_idx"]].set_args("frame", [self._rel_path(path)],
                                          in_anim=True)
         self._mark_dirty()
@@ -3546,6 +5474,23 @@ class OpenBorPanel(QWidget):
         return ed.text()
 
     # ---------------- 动画操作 ----------------
+    def _inherit_offset_args(self):
+        """新 anim 的 offset：顺着新 anim 定义行往上看，取离它最近的
+        那个 frame 的 offset；一个都没有才退回 0 0。"""
+        if self._text_mode:
+            for raw in reversed(self._txt_lines()):
+                t = raw.split()
+                if len(t) >= 3 and t[0].lower() == "offset":
+                    return t[1], t[2]
+        elif self.doc is not None:
+            for an in reversed(self.doc.anims):
+                for ln in reversed(an.lines):
+                    if ln.cmd() == "offset":
+                        ar = ln.args()
+                        if len(ar) >= 2:
+                            return ar[0], ar[1]
+        return "0", "0"
+
     def add_anim(self):
         if self.doc is None:
             return
@@ -3553,6 +5498,7 @@ class OpenBorPanel(QWidget):
         if not ok or not name.strip():
             return
         name = name.strip()
+        ox, oy = self._inherit_offset_args()
         if self._text_mode:
             anims, _ = self._text_scan()
             if any(a[0].lower() == name.lower() for a in anims):
@@ -3561,7 +5507,8 @@ class OpenBorPanel(QWidget):
             lines = self._txt_lines()
             while lines and not lines[-1].strip():
                 lines.pop()
-            lines += ["", "", "anim " + name, "\tdelay 10", "\toffset 0 0"]
+            lines += ["", "", "anim " + name, "\tdelay 10",
+                      f"\toffset {ox} {oy}"]
             self._txt_set_lines(lines)
             self.anim_idx = len(anims)
             self.txt_edit.flash_line(len(lines) - 3)
@@ -3571,7 +5518,7 @@ class OpenBorPanel(QWidget):
             QMessageBox.warning(self, "添加动画", "同名动画已存在。")
             return
         a = Anim(name)
-        a.lines = [Line("\tdelay 10"), Line("\toffset 0 0")]
+        a.lines = [Line("\tdelay 10"), Line(f"\toffset {ox} {oy}")]
         self.doc.anims.append(a)
         self._mark_dirty()
         self.anim_idx = len(self.doc.anims) - 1
@@ -3751,7 +5698,7 @@ class OpenBorPanel(QWidget):
                 # 真没问题了：底色和字色都要还原，不能只清底色留着红字
                 it.setBackground(QBrush())
                 it.setForeground(QBrush())
-            it.setToolTip("\n".join(m for _, m, _ in issues) or "无问题")
+            #it.setToolTip("\n".join(m for _, m, _ in issues) or "无问题")
             return
 
     def _sync_entity_issues(self):
@@ -3782,7 +5729,9 @@ class OpenBorPanel(QWidget):
         self.timeline.clear_cache()
         self._undo_seal()          # 保存前把未封口的改动收成一条记录
         self._refresh_all()
-        QMessageBox.information(self, "保存完成", "已写回 TXT。")
+        self._update_scan_cache_current()   # 扫描缓存跟着这次保存走
+        # 写完不再弹「保存完成」：状态栏轻提示即可
+        self._status_tip("已写回 TXT。")
 
     def reload_entity(self):
         """重载 TXT：直接复用“装载实体”的流程，再作废撤销栈。"""
@@ -3810,5 +5759,6 @@ class OpenBorPanel(QWidget):
             self.timeline.clear_cache()
             self._refresh_all()
         else:
-            self._load_entity_row(self._ent_order[row])
+            if not self._load_entity_row(self._ent_order[row]):
+                self._refresh_all()
         self._undo_reset()         # 重载 = 换了一份文本，撤销栈作废
