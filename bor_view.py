@@ -11,13 +11,18 @@ import os
 import re
 import sys
 
-from PyQt5.QtCore import QPoint, QPointF, QRectF, QSizeF, QTimer, Qt
+from PyQt5.QtCore import QPoint, QPointF, QRectF, QSize, QSizeF, QTimer, Qt
 from PyQt5.QtGui import (QBrush, QColor, QDoubleValidator, QFont, QIcon, QIntValidator, QLinearGradient, QPainter, QPen, QPixmap, QPolygonF, QSyntaxHighlighter, QTextCharFormat, QTextCursor, QTextFormat, QTransform)
 from PyQt5.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QFileDialog, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMenu, QMessageBox, QPushButton, QSizePolicy, QSpinBox, QTextEdit, QVBoxLayout, QWidget)
 
 # 本项目的其它模块
-from bor_data import (HEADER_CMDS, HEADER_TAB_WIDTH, SCRIPT_EVENTS, bor_dm, bs, is_script_end, is_script_start, resolve_frame_path)
+from bor_data import (HEADER_CMDS, HEADER_TAB_WIDTH, SCRIPT_EVENTS, bor_dm, bs, is_script_end, is_script_start, resolve_frame_path, script_marks)
 from core import (MARK_COLORS, VIVID_COLORS, iu)
+
+# 攻击预览（关卡场景 + 假人试打）暂时停用：入口按钮设为不可用，代码保留。
+# 未来若拆分模块 / 打包发布，AttackPreview 及其依赖（SceneCanvas / Actor /
+# AttackPreviewHost）应拆到单独文件并在打包清单里排除，免得徒增体积。
+ATTACK_PREVIEW_ENABLED = False
 
 
 
@@ -118,7 +123,7 @@ class BorCanvas(QWidget):
                                  "（♪ 带删除线 = 已静音）")
         self.btn_mute.clicked.connect(self._mute_clicked)
         # 恢复设置：默认缩放 + 锚点居中
-        self.btn_reset = QPushButton("恢复设置", self)
+        self.btn_reset = QPushButton("恢复显示", self)
         self.btn_reset.setFixedSize(62, 20)
         self.btn_reset.setStyleSheet(
             "QPushButton{font-size:11px;padding:0px;}"
@@ -261,11 +266,19 @@ class BorCanvas(QWidget):
 
     # ---- drawmethod 显示 ----
     def _dm_raw(self):
-        """当前帧的 drawmethod 规格（**不管开关**），没有则 None。"""
+        """当前帧的 drawmethod 规格（**不管开关**），没有则 None。
+
+        新版写法在 fr["dm"]（{子命令: 参数}），老写法是一整行整数，
+        存在 fr["drawmethod"]。两种都要认，不然老 mod 的 flipx / scale
+        会完全失效（图照原样画、判定框也不动）。
+        """
         fr = self.panel.current_frame_info()
         if fr is None or fr.get("nodm"):
             return None
-        s = bor_dm.parse(fr.get("dm") or {}, self._pal)
+        dm = dict(fr.get("dm") or {})
+        if not dm and fr.get("drawmethod"):
+            dm = {"": list(fr["drawmethod"])}
+        s = bor_dm.parse(dm, self._pal)
         return s if s["on"] else None
 
     def dm_spec(self):
@@ -648,6 +661,15 @@ class BorCanvas(QWidget):
         self.btn_reset.move(88, 21)
         self.btn_dm.move(154, 21)
 
+    def keyPressEvent(self, e):
+        """画布上也认 Delete：删当前选中的那一帧（同「删除帧」按钮）。"""
+        if e.key() == Qt.Key_Delete:
+            fn = getattr(self.panel, "del_frame", None)
+            if fn is not None:
+                fn()
+                return
+        super().keyPressEvent(e)
+
     def wheelEvent(self, e):
         d = e.angleDelta().y()
         dx = e.angleDelta().x()
@@ -691,9 +713,9 @@ SPAWN_COLOR = QColor(120, 235, 160)
 class BorTimeline(QWidget):
     """单轨时间轴（暗底）：缩略图、光标线、方向键、滚轮查看、
     空格播放、jumpframe/dropframe/landframe 彩色标记、sound 小喇叭、
-    生成 entity 的帧标记 ✦、右下角的“攻击预览”按钮。"""
+    生成 entity 的帧标记 ✦。（攻击预览按钮已从 GUI 移除，实现代码保留）"""
 
-    RULER = 18
+    RULER = 26
 
     def __init__(self, panel, with_attack_button=True):
         super().__init__()
@@ -701,22 +723,26 @@ class BorTimeline(QWidget):
         self.cell_w = 56
         self.scroll_x = 0
         self._scrub = False
+        self._drag_src = None       # 拖帧移动：被拖的帧下标
+        self._drag_dst = None       # 拖帧移动：目标位置下标
+        self._press_x = 0
+        self._press_i = None
         self._thumbs = {}
-        self.setFixedHeight(104)
+        self.setFixedHeight(112)
         self.setMinimumWidth(220)
         self.setFocusPolicy(Qt.StrongFocus)
-        # ---- 右下角：攻击预览（只有带攻击框的动画才允许按下） ----
+        # ---- 右下角：攻击预览按钮已从 GUI 移除（#139）----
+        # 实现（AttackPreview / _open_attack_preview / OpenBorPanel.
+        # open_attack_preview）全部保留，只是不再有可见入口。btn_atk
+        # 对象也保留：set_attack_enabled / resizeEvent 等旧调用点不用改，
+        # 将来要恢复只需把它重新 show() 出来并接上 clicked。
         self.btn_atk = QPushButton("预览", self)
         self.btn_atk.setFixedSize(46, 22)
         self.btn_atk.setToolTip(
-            "攻击预览：新开一个窗口，用关卡场景 + 假人试打这个攻击动画"
-            "\n（只有带攻击框的动画才能按）")
+            "攻击预览（入口已移除）：实现代码保留，未启用。")
+        self.btn_atk.hide()
+        self.btn_atk.setEnabled(ATTACK_PREVIEW_ENABLED)
         self.right_pad = 0
-        if with_attack_button:
-            self.btn_atk.clicked.connect(self._open_attack_preview)
-            self.right_pad = self.btn_atk.width() + 10
-        else:
-            self.btn_atk.hide()
 
     def _open_attack_preview(self):
         fn = getattr(self.panel, "open_attack_preview", None)
@@ -724,12 +750,9 @@ class BorTimeline(QWidget):
             fn()
 
     def set_attack_enabled(self, on):
-        """当前动画有没有攻击框 → 决定“预览”按钮能不能按。"""
-        self.btn_atk.setVisible(True)
-        self.btn_atk.setEnabled(bool(on))
-        self.btn_atk.setToolTip(
-            "攻击预览：新开一个窗口，用关卡场景 + 假人试打这个攻击动画"
-            + ("" if on else "\n（当前动画没有攻击框）"))
+        """#139 预览按钮已从 GUI 移除：保留实现，不再显示 / 启用。"""
+        self.btn_atk.setVisible(False)
+        self.btn_atk.setEnabled(False)
 
     def view_width(self):
         """画格子的可用宽度（右下角按钮占掉的那条不算）。"""
@@ -865,6 +888,16 @@ class BorTimeline(QWidget):
                      else QPen(QColor(30, 32, 38), 1))
             p.setBrush(Qt.NoBrush)
             p.drawRect(cell)
+        # 拖帧移动：原帧虚线框 + 目标位置一条白色插入条
+        if self._drag_src is not None and self._drag_dst is not None:
+            p.setPen(QPen(QColor(242, 201, 76), 1, Qt.DashLine))
+            p.setBrush(Qt.NoBrush)
+            p.drawRect(self._cell_rect(self._drag_src))
+            dc = self._cell_rect(self._drag_dst)
+            ix = int(dc.left() - 3)
+            p.fillRect(QRectF(ix, self.RULER, 4,
+                              self.height() - self.RULER),
+                       QColor(255, 255, 255))
         phx = cur * cw - self.scroll_x
         p.setPen(QPen(QColor(229, 83, 75), 2))
         p.drawLine(int(phx), 0, int(phx), self.height())
@@ -899,15 +932,60 @@ class BorTimeline(QWidget):
                     self.panel.edit_frame_script(i)
                     return
             self.panel.stop_play()
+            self._press_x = e.pos().x()
+            # 只有严格点在帧区域（标数栏 RULER 以下）按下，拖动才算拖帧；
+            # 在标数栏上横拖只是挪播放头
+            on_cell = e.pos().y() > self.RULER
+            self._press_i = i if (on_cell and frames
+                                  and 0 <= i < len(frames)) else None
+            self._drag_src = self._drag_dst = None
             self._scrub = True
             self._scrub_to(e.pos().x())
 
     def mouseMoveEvent(self, e):
+        if self._drag_src is not None:
+            # 拖帧移动中：目标位 = 指针下的帧下标（夹到范围内）
+            n = len(self._frames())
+            self._drag_dst = max(0, min(self._index_at(e.pos().x()),
+                                        n - 1))
+            self.update()
+            return
         if self._scrub:
+            if self._press_i is not None and \
+                    abs(e.pos().x() - self._press_x) > 6:
+                # 横着拖出一小段 → 进入拖帧移动模式（不再跟着挪播放头）
+                self._scrub = False
+                self._drag_src = self._press_i
+                self._drag_dst = self._press_i
+                self.setCursor(Qt.ClosedHandCursor)
+                self.update()
+                return
             self._scrub_to(e.pos().x())
 
     def mouseReleaseEvent(self, e):
         self._scrub = False
+        self._press_i = None
+        if self._drag_src is not None:
+            src, dst = self._drag_src, self._drag_dst
+            self._drag_src = self._drag_dst = None
+            self.setCursor(Qt.ArrowCursor)
+            self.update()
+            if dst is not None and dst != src:
+                fn = getattr(self.panel, "move_frame", None)
+                if fn is not None:
+                    fn(src, dst)
+
+    def mouseDoubleClickEvent(self, e):
+        """双击帧 = 替换帧图片（和按「替换帧」按钮等价）。"""
+        if e.button() != Qt.LeftButton:
+            return
+        frames = self._frames()
+        i = self._index_at(e.pos().x())
+        if frames and 0 <= i < len(frames):
+            self.panel.set_frame_idx(i)
+            fn = getattr(self.panel, "replace_frame", None)
+            if fn is not None:
+                fn()
 
     def keyPressEvent(self, e):
         frames = self._frames()
@@ -922,6 +1000,10 @@ class BorTimeline(QWidget):
             self.panel.set_frame_idx(0)
         elif k == Qt.Key_End:
             self.panel.set_frame_idx(max(0, n - 1))
+        elif k == Qt.Key_Delete:
+            fn = getattr(self.panel, "del_frame", None)
+            if fn is not None:
+                fn()
         elif k == Qt.Key_Space:
             if self.panel._play_mode:
                 self.panel.stop_play()
@@ -969,6 +1051,84 @@ else:
     _SETTINGS_DIR = os.path.dirname(os.path.abspath(__file__))
 SETTINGS_PATH = os.path.join(_SETTINGS_DIR, "spriter_settings.json")
 
+# ---- 附带资源目录（ico / paxplode …）----
+# 冻结后 PyInstaller 把 --add-data 的东西放进 exe 旁的 _internal，
+# 两种布局都找一遍，源码模式就找本文件所在目录。
+if getattr(sys, "frozen", False):
+    _RES_DIR = os.path.dirname(os.path.abspath(sys.executable))
+    if not os.path.isdir(os.path.join(_RES_DIR, "ico")):
+        _alt = os.path.join(_RES_DIR, "_internal")
+        if os.path.isdir(_alt):
+            _RES_DIR = _alt
+else:
+    _RES_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+def res_path(*parts):
+    """资源文件（ico / paxplode）的绝对路径，源码模式与封装后都对。"""
+    p = os.path.join(_RES_DIR, *parts)
+    if os.path.exists(p):
+        return p
+    alt = os.path.join(_SETTINGS_DIR, "_internal", *parts)
+    return alt if os.path.exists(alt) else p
+
+
+def res_icon(name):
+    """ico 目录里的图标（找不到就返回空 QIcon，不至于崩）。"""
+    return QIcon(res_path("ico", name))
+
+
+# 无边框纯图标按钮的样式（hover / pressed 得自己补：这条优先级高于 core.QSS）
+_ICON_ONLY_QSS = ("QPushButton{border:none;background:transparent;"
+                  "border-radius:4px;padding:2px;}"
+                  "QPushButton:hover{background:#e8edf3;}"
+                  "QPushButton:pressed{background:#dbe2ec;}")
+
+_IMG_EXT = (".png", ".ico", ".jpg", ".jpeg", ".bmp", ".gif",
+            ".svg", ".webp", ".xpm")
+
+
+def make_btn(text_or_icon, tip="", slot=None, icon_size=20, btn_size=28):
+    """按钮工厂：传一个字符串，自动决定做成「图标按钮」还是「文字按钮」。
+
+    - 字符串**形式上**像图片路径（带图片后缀，或含路径分隔符）→ 无边框
+      纯图标按钮，图标取 ico/ 目录下同名文件（只看形式，不检测文件是否
+      真实存在 —— 这样换图标只要改这个字符串就行）。
+    - 否则 → 普通文字按钮，按钮上显示的就是这个字符串本身。
+
+    用法：
+        self.btn_zin  = make_btn("icons8-zoomin.png",  "放大",  slot)
+        self.btn_fit  = make_btn("适应窗口",            "",      slot)
+    """
+    s = (text_or_icon or "").strip()
+    ext = os.path.splitext(s)[1].lower()
+    looks_like_icon = bool(s) and (ext in _IMG_EXT or "/" in s or "\\" in s)
+    if looks_like_icon:
+        b = QPushButton("")
+        b.setIcon(res_icon(s))
+        b.setIconSize(QSize(icon_size, icon_size))
+        b.setFixedSize(btn_size, btn_size)
+        b.setStyleSheet(_ICON_ONLY_QSS)
+        b.setCursor(Qt.PointingHandCursor)
+    else:
+        b = QPushButton(s)
+    if tip:
+        b.setToolTip(tip)
+    if slot is not None:
+        b.clicked.connect(slot)
+    return b
+
+
+def ascii_only(s):
+    """字符串是否全为 ASCII（兼容 Python 3.6）。
+
+    str.isascii() 是 Python 3.7 才加入的，而打包 / 老环境里的解释器可能
+    还是 3.6 —— 直接调用会在构造面板时抛
+    ``AttributeError: 'str' object has no attribute 'isascii'`` 直接崩掉。
+    用 ord 判断等价，且所有版本都能跑。
+    """
+    return all(ord(c) < 128 for c in str(s))
+
 
 class blocked:
     """临时屏蔽一批控件的信号（刷新界面回写值时用）。
@@ -979,7 +1139,18 @@ class blocked:
     """
 
     def __init__(self, *widgets):
-        self.widgets = [w for w in widgets if w is not None]
+        # **必须去重**：同一个控件传两次时，__enter__ 里第二次
+        # blockSignals(True) 的返回值是 True（已被屏蔽），__exit__ 就会把
+        # 信号"恢复"成屏蔽状态 —— 控件从此再也不发信号。
+        # CmdField._all_widgets() 对 bi 型会把 ck 算两遍（既在 widgets
+        # 里又是 self.ck），正是这个 bug 让「快攻 / 单伤 / idle」这类
+        # 复选框勾了没反应（用户第十六批报的失效问题）。
+        seen, ws = set(), []
+        for w in widgets:
+            if w is not None and id(w) not in seen:
+                seen.add(id(w))
+                ws.append(w)
+        self.widgets = ws
 
     def __enter__(self):
         self.saved = [w.blockSignals(True) for w in self.widgets]
@@ -1304,11 +1475,23 @@ class DeferSpinBox(DeferredMixin, QSpinBox):
 # ============================================================ 命令字段单元
 class CmdField:
     """一个命令字段：启用勾选框 + 命令名标签 + 控件，横排一条。
-    bi 型：勾选框本身即值；其余型：勾选仅启用，取消勾选删除命令行。"""
+    bi 型：勾选框本身即值；其余型：勾选仅启用，取消勾选删除命令行。
 
-    def __init__(self, panel, cmd, spec, frame_level=False):
+    label 只是**界面上显示**的文字（可以本地化成「耗蓝」「quake帧」）；
+    cmd 才是**写进 txt** 的引擎命令名。两者必须分开 —— 以前共用一个
+    字符串，用户把标签改成中文后就会把中文当属性名写进动画定义段。
+    """
+
+    def __init__(self, panel, cmd, spec, frame_level=False, label=None):
         self.panel = panel
+        # cmd 必须是引擎认得的 ASCII 命令名。界面文字（label）可以本地化，
+        # 但绝不能混进来 —— 以前两者共用一个字符串，勾选「快攻」时写进
+        # txt 的是「快攻 1」而不是 fastattack 1，等于这个设置完全失效。
+        if not ascii_only(cmd):
+            print("[CmdField] 命令名 %r 含非 ASCII 字符，写进 txt 会失效；"
+                  % cmd + "请检查 openbor_ui.field_cmd() 的标签映射。")
         self.cmd = cmd
+        self.label = label or cmd
         self.spec = spec
         self.frame_level = frame_level
         self.unit = QWidget()
@@ -1321,17 +1504,17 @@ class CmdField:
         self._interactive = []
         t = spec[0] if isinstance(spec, tuple) else spec
         if t == "bi":
-            self.ck = QCheckBox(cmd)
+            self.ck = QCheckBox(self.label)
             self.ck.setToolTip("勾选写入命令，取消勾选删除命令行")
             self.ck.stateChanged.connect(lambda _: self._changed())
             lay.addWidget(self.ck)
             self.widgets.append(self.ck)
         else:
             self.ecb = QCheckBox()
-            self.ecb.setToolTip(f"勾选启用 {cmd} 设置")
+            self.ecb.setToolTip(f"勾选启用 {self.label} 设置")
             self.ecb.stateChanged.connect(self._enable_toggled)
             lay.addWidget(self.ecb)
-            lay.addWidget(_lbl(cmd))
+            lay.addWidget(_lbl(self.label))
             if t == "int":
                 s = NumEdit(spec[1], spec[2], 35)
                 s.editingFinished.connect(self._changed)
@@ -1452,11 +1635,17 @@ class CmdField:
         return None
 
     def _all_widgets(self):
-        """本字段涉及的全部控件（屏蔽信号时用）。"""
-        ws = list(self.widgets)
-        for attr in ("ck", "ecb", "le"):
-            w = getattr(self, attr, None)
-            if w is not None:
+        """本字段涉及的全部控件（屏蔽信号时用），**去重保序**。
+
+        bi 型的勾选框 self.ck 同时也在 self.widgets 里；不去重的话
+        blocked() 会把它屏蔽两次并在退出时把信号设回「屏蔽」，从此
+        勾选再也不触发写回（快攻 / 单伤 / idle 这类设置整体失效）。
+        """
+        ws, seen = [], set()
+        for w in list(self.widgets) + [getattr(self, a, None)
+                                       for a in ("ck", "ecb", "le")]:
+            if w is not None and id(w) not in seen:
+                seen.add(id(w))
                 ws.append(w)
         return ws
 
@@ -1771,7 +1960,9 @@ class BorHighlighter(QSyntaxHighlighter):
 
     def _classify(self, word):
         w = word.lower()
-        if w in ATTACK_KWS:
+        # attack 后面跟任意数字都是攻击框命令（attack33 / attack100 …），
+        # 有限集合列不全，用 _ATTACK_RE 兜底；集合里的是其它攻击类关键字。
+        if w in ATTACK_KWS or _ATTACK_RE.match(w):
             return "attack"
         if w in ANIM_HDR_KWS:
             return "animhdr"          # 动画 Header 级：和帧级命令区分开
@@ -1780,6 +1971,34 @@ class BorHighlighter(QSyntaxHighlighter):
         if w in HEADER_KWS:
             return "header"
         return None
+
+    def _paint_script(self, text, code, state):
+        """按行内标记位置给脚本段着色，并返回行末脚本状态。
+
+        @script / @end_script 不要求独占一行，也不要求前面是空白。
+        例如 ``}@end_script`` 的右花括号和结束标记属于脚本段，但其后的
+        普通文本必须立刻恢复普通着色；同一行有多个标记时按顺序处理。
+        """
+        marks = script_marks(code)
+        if not marks:
+            if state == 1:
+                self.setFormat(0, len(text), self.sc_fmt)
+            return state
+        in_script = state == 1
+        start = 0
+        for kind, pos in marks:
+            if kind == "start":
+                if not in_script:
+                    in_script = True
+                    start = pos
+            elif in_script:
+                end = min(len(text), pos + len("@end_script"))
+                self.setFormat(start, end - start, self.sc_fmt)
+                in_script = False
+                start = end
+        if in_script:
+            self.setFormat(start, len(text) - start, self.sc_fmt)
+        return 1 if in_script else 0
 
     def highlightBlock(self, text):
         state = self.previousBlockState()
@@ -1791,36 +2010,43 @@ class BorHighlighter(QSyntaxHighlighter):
         if ci >= 0:
             code = text[:ci]
         tok0 = code.strip().split()
-        if state == 1:
-            self.setFormat(0, len(text), self.sc_fmt)
-            self.setCurrentBlockState(
-                0 if is_script_end(tok0[0].lower() if tok0 else "") else 1)
-            return
-        self.setCurrentBlockState(0)
-        # 块开头：@script，或 script @script（整块都是 script 字段的值）
-        if tok0 and is_script_start(tok0[0].lower(), tok0[1:]):
-            self.setFormat(0, len(text), self.sc_fmt)
-            self.setCurrentBlockState(1)
-            return
-        if stripped.startswith("@cmd"):
-            self.setFormat(0, len(text), self.sc_fmt)
-            return
+
+        # 先画普通注释 / @cmd / 首关键字，再用脚本区间覆盖相应字符。
+        # 不能像旧实现那样只看 tok0[0]：'}@end_script' 的第一个 token
+        # 并不是 '@end_script'，但其中的行内标记同样必须结束脚本块。
         if ci >= 0:
             self.setFormat(ci, len(text) - ci, self.cm_fmt)
-        if not tok0:
-            return
-        kind = self._classify(tok0[0])
-        if kind is None:
-            return
-        # 第一关键字 = 行内第一个 token，其后必然是空白或行尾
-        pos = code.index(tok0[0])
-        self.setFormat(pos, len(tok0[0]), self.kw_fmt[kind])
+        if stripped.startswith("@cmd"):
+            self.setFormat(0, len(text), self.sc_fmt)
+        elif tok0:
+            kind = self._classify(tok0[0])
+            if kind is not None:
+                # 第一关键字 = 行内第一个 token，其后必然是空白或行尾
+                pos = code.index(tok0[0])
+                self.setFormat(pos, len(tok0[0]), self.kw_fmt[kind])
+        self.setCurrentBlockState(self._paint_script(text, code, state))
 
 
 # ============================================================ 源码编辑框
 
 
 # ============================================================ 源码编辑框
+class _LineNumberArea(QWidget):
+    """BorTextEdit 左侧行号栏：绘制委托给编辑器本体（#158）。
+
+    QPlainTextEdit 有 firstVisibleBlock() / updateRequest()，QTextEdit 没有；
+    这里改由编辑器用 documentLayout().blockBoundingRect() 配合垂直滚动条
+    换算行号位置（实测与 cursorRect().top() 逐像素一致）。
+    """
+
+    def __init__(self, editor):
+        super().__init__(editor)
+        self._editor = editor
+
+    def paintEvent(self, e):
+        self._editor._paint_line_numbers(e)
+
+
 class BorTextEdit(QTextEdit):
     """Ctrl+D 原地复制当前行；Ctrl+3 / Ctrl+Q 注释（/取消注释）选中行。
     当前行淡色高亮；flash_line() 可跳到指定行并做黄色闪烁提示。"""
@@ -1833,12 +2059,96 @@ class BorTextEdit(QTextEdit):
         self._flash_steps = 0
         self._flash_blocks = []          # [(行号, 基础色)]
         self._err_marks = []             # [(行号, QColor)] 持久错误标记
+        self._find_marks = []            # [(行号, 行内起点, 长度, QColor)] 查找匹配
         self._flash_timer = QTimer(self)
         self._flash_timer.setInterval(95)
         self._flash_timer.timeout.connect(self._flash_tick)
         self.cursorPositionChanged.connect(self._update_extra)
         self.textChanged.connect(self._update_extra)
         self._fsize = self.fontPointSize() or 10.0
+        # ---- 行号栏（#158）：默认关闭，只有动画编辑页显式开启 ----
+        # 关卡页的「生成对象列表」也复用本类，那边不在需求范围内，保持原样。
+        self._line_numbers = False
+        self._ln_area = _LineNumberArea(self)
+        self.document().blockCountChanged.connect(
+            lambda _n: self._update_ln_width())
+        self.verticalScrollBar().valueChanged.connect(
+            lambda _v: self._ln_area.update())
+        self.textChanged.connect(lambda: self._ln_area.update())
+        self.cursorPositionChanged.connect(lambda: self._ln_area.update())
+        self._update_ln_width()
+
+    # ---- 行号栏（#158）----
+    def set_line_numbers(self, on):
+        """开 / 关行号栏。动画编辑页开；关卡页复用本类的源码框保持关闭。"""
+        self._line_numbers = bool(on)
+        self._update_ln_width()
+
+    def _ln_width(self):
+        """宽到能放下最大行号（至少两位），按当前字体算。"""
+        digits = max(2, len(str(max(1, self.document().blockCount()))))
+        return 12 + self.fontMetrics().width("9") * digits
+
+    def _update_ln_width(self):
+        area = getattr(self, "_ln_area", None)
+        if area is None:
+            return              # 构造期 resizeEvent 可能早于行号栏创建
+        if not getattr(self, "_line_numbers", False):
+            self.setViewportMargins(0, 0, 0, 0)
+            area.setGeometry(0, 0, 0, 0)
+            return
+        w = self._ln_width()
+        self.setViewportMargins(w, 0, 0, 0)
+        cr = self.contentsRect()
+        area.setGeometry(cr.left(), cr.top(), w, cr.height())
+        area.update()
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self._update_ln_width()
+
+    def _paint_line_numbers(self, e):
+        if not getattr(self, "_line_numbers", False):
+            return
+        p = QPainter(self._ln_area)
+        if self._night:
+            bg, fg, rule = (QColor("#1e242d"), QColor("#8492a4"),
+                            QColor("#3a4452"))
+            hi = QColor("#ffc861")
+        else:
+            bg, fg, rule = (QColor("#f1f5fa"), QColor("#64748b"),
+                            QColor("#d5dde7"))
+            hi = QColor("#b45309")
+        p.fillRect(e.rect(), bg)
+        x = self._ln_area.width() - 1
+        p.setPen(QPen(rule, 1))
+        p.drawLine(x, e.rect().top(), x, e.rect().bottom())
+        p.setFont(self.font())
+        p.setPen(fg)
+        doc = self.document()
+        lay = doc.documentLayout()
+        off = self.verticalScrollBar().value()
+        h = self.viewport().height()
+        w = self._ln_area.width() - 7
+        cur = self.textCursor().blockNumber()
+        b = doc.begin()
+        n = 0
+        while b.isValid():
+            r = lay.blockBoundingRect(b)
+            top = r.top() - off
+            if top > h + r.height():
+                break          # 已越过视口下沿，后面的块不用再算
+            bottom = r.bottom() - off
+            if bottom >= 0 and top <= h:
+                if n == cur:
+                    p.setPen(hi)          # 当前行号醒目，方便 debug 定位
+                p.drawText(0, int(top), w, int(r.height()),
+                           Qt.AlignRight | Qt.AlignVCenter, str(n + 1))
+                if n == cur:
+                    p.setPen(fg)
+            b = b.next()
+            n += 1
+        p.end()
 
     # ---- 行背景 ----
     def _mk_sel(self, block_no, color):
@@ -1854,6 +2164,7 @@ class BorTextEdit(QTextEdit):
     def set_night(self, on):
         self._night = on
         self._update_extra()
+        self._ln_area.update()      # #158：行号栏配色也跟着切
 
     def set_error_lines(self, marks):
         """持久标红某些行（错误标记，直到下次调用才消失）。
@@ -1880,7 +2191,29 @@ class BorTextEdit(QTextEdit):
                 s = self._mk_sel(blk, c)
                 if s is not None:
                     sels.append(s)
+        # 查找条给的全文匹配：局部字符高亮，放在最后（重叠时盖住整行底色）
+        for blk, st, ln, col in self._find_marks:
+            b = self.document().findBlockByNumber(blk)
+            if not b.isValid():
+                continue
+            c = QTextCursor(b)
+            c.setPosition(b.position() + st)
+            c.setPosition(b.position() + st + ln, QTextCursor.KeepAnchor)
+            sel = QTextEdit.ExtraSelection()
+            sel.cursor = c
+            sel.format.setBackground(col)
+            # 高亮底色上强制用深色字：浅色/夜间模式的正文字都是灰白，
+            # 单给一层亮底会看不清（#140）。ExtraSelection 的字符格式
+            # 会盖住语法高亮，正好只在匹配片段上生效。
+            sel.format.setForeground(QColor("#241700"))
+            sels.append(sel)
         self.setExtraSelections(sels)
+
+    def set_find_marks(self, marks):
+        """查找 / 替换条用：[(行号, 行内起点, 长度, 颜色)] → 全文高亮。"""
+        self._find_marks = [(b, s, n, QColor(c))
+                            for b, s, n, c in (marks or [])]
+        self._update_extra()
 
     def _flash_tick(self):
         self._flash_steps -= 1
@@ -1958,6 +2291,7 @@ class BorTextEdit(QTextEdit):
                 f = self.font()
                 f.setPointSizeF(self._fsize)
                 self.setFont(f)
+                self._update_ln_width()   # #158：字号变了，行号栏宽/行高跟上
                 e.accept()
                 return
         super().wheelEvent(e)
@@ -2274,6 +2608,11 @@ class SceneCanvas(QWidget):
             self.floor_top = int(self.height() * 0.24)
 
     # ---- 画 ----
+    def actor_order(self, acts):
+        """实体绘制顺序（后画的盖在上面）。默认按 z 深度，子类可重写
+        来做「攻击方/受击方谁盖谁」这类层次设置。"""
+        return sorted(acts, key=lambda a: a.pos()[1])
+
     def paintEvent(self, e):
         p = QPainter(self)
         w, h = self.width(), self.height()
@@ -2306,7 +2645,7 @@ class SceneCanvas(QWidget):
         self._draw_ruler(p)
         # 实体：z 小的（远的）先画
         acts = [a for a in self.win.actors if a.cur is not None]
-        acts.sort(key=lambda a: a.pos()[1])
+        acts = self.actor_order(acts)
         for a in acts:
             self._draw_actor(p, a)
         # move 位移：从起点（base）画粗箭头指到当前位置
@@ -2394,9 +2733,14 @@ class SceneCanvas(QWidget):
         if self.show_boxes:
             bb = bs.bbox_of(fr)
             if bb:
+                # 受击框按原本地坐标画，不跟着 drawmethod 变
                 self._box(p, a.scene_box(bb), QColor(60, 140, 255))
             ab = bs.attack_box(fr)
             if ab:
+                # #144 攻击框按原本地坐标画，**不**随 drawmethod 的
+                # scale / flip / rotate 变换（用户明确要求）。bbox 上面
+                # 那段保持原样不动；_attack_dm_geometry / _box_dm 两个
+                # 实现保留，只是不再参与攻击框绘制。
                 self._box(p, a.scene_box(ab[:4] + (ab[6] or 40,)),
                           QColor(255, 70, 70))
         # 名字
@@ -2412,6 +2756,43 @@ class SceneCanvas(QWidget):
         p.setPen(QPen(color, 1))
         p.setBrush(QColor(color.red(), color.green(), color.blue(), 45))
         p.drawRect(QRectF(a, b))
+
+    def _attack_dm_geometry(self, fr, actor, sx, sy, y):
+        """攻击框用的 drawmethod 几何变换（屏幕坐标），没有则 None。
+
+        变换中心 = 帧 offset 点：精灵左上角 + offset。和主画布 BorCanvas
+        的规则一致。只给攻击框用；受击框（bbox）仍按原本地坐标画。
+        老写法（drawmethod 一整行整数）也认。
+        """
+        dm = dict(fr.get("dm") or {})
+        if not dm and fr.get("drawmethod"):
+            dm = {"": list(fr["drawmethod"])}
+        if not dm:
+            return None
+        spec = bor_dm.parse(dm, None)
+        if not spec["on"]:
+            return None
+        ox, oy = actor.draw_offset()
+        tlx = sx - ox * self.scale
+        tly = sy - (oy + y) * self.scale
+        pivot = QPointF(tlx + ox * self.scale, tly + oy * self.scale)
+        return bor_dm.geometry(spec, pivot)
+
+    def _box_dm(self, p, sb, color, geom):
+        """画被 drawmethod 变换过的攻击框：四个角点映射成多边形。
+
+        旋转 / 倾斜后框不再是矩形，所以画四边形而不是外接矩形，位置
+        和大小都能跟着 flip / scale / rotate / shift 一起变。
+        """
+        a = QPointF(self.x_to_x(sb[0]), self.z_to_y(sb[2]))
+        b = QPointF(self.x_to_x(sb[1]), self.z_to_y(sb[3]))
+        r = QRectF(a, b).normalized()
+        poly = QPolygonF([r.topLeft(), r.topRight(),
+                          r.bottomRight(), r.bottomLeft()])
+        poly = geom.map(poly)
+        p.setPen(QPen(color, 1))
+        p.setBrush(QColor(color.red(), color.green(), color.blue(), 45))
+        p.drawPolygon(poly)
 
     def _draw_fx(self, p):
         for fx in self.win.fx:
@@ -2506,6 +2887,11 @@ class SceneCanvas(QWidget):
             cur = self.to_level(e.pos())
             self.win.victim.base_x = bx + (cur[0] - start[0])
             self.win.victim.base_z = bz + (cur[1] - start[1])
+            # 摔技窗口可以借这个回调把拖动「落实」下来（持久化 + 写回
+            # position 参数）；普通攻击预览没有这个回调，行为不变。
+            cb = getattr(self.win, "on_victim_dragged", None)
+            if cb is not None:
+                cb(self.win.victim.base_x, self.win.victim.base_z)
             self.update()
         else:
             _, start, cx = self._drag
@@ -2513,6 +2899,12 @@ class SceneCanvas(QWidget):
             self.update()
 
     def mouseReleaseEvent(self, e):
+        if self._drag and self._drag[0] == "victim":
+            # 拖动结束：摔技窗口借这个回调把位置正式写回 position 参数
+            v = getattr(self.win, "victim", None)
+            cb = getattr(self.win, "on_victim_drag_end", None)
+            if v is not None and cb is not None:
+                cb(v.base_x, v.base_z)
         self._drag = None
 
     def wheelEvent(self, e):
@@ -2624,7 +3016,8 @@ class AttackPreview(QWidget):
         self.cmb_victim = QComboBox()
         self.cmb_victim.setMinimumWidth(150)
         self.cmb_victim.addItem("（不放假人）")
-        names = sorted({(n or "") for n, _, _ in panel.entities if n})
+        names = sorted({(n or "") for n, _, _ in panel.entities if n},
+                       key=bs.ci_key)
         for n in names:
             self.cmb_victim.addItem(n)
         self.cmb_victim.currentIndexChanged.connect(self._pick_victim)
@@ -2637,10 +3030,11 @@ class AttackPreview(QWidget):
         top.addWidget(self.cmb_react)
 
         self.sp_grav = QSpinBox()
-        self.sp_grav.setRange(0, 40)
-        self.sp_grav.setValue(0)
-        self.sp_grav.setSuffix(" ‰")
-        self.sp_grav.setToolTip("跳跃重力；0 = 按 jumpframe 初速自动定标")
+        self.sp_grav.setRange(0, 50)
+        self.sp_grav.setValue(10)
+        self.sp_grav.setSuffix(" %")
+        self.sp_grav.setToolTip(
+            "跳跃重力（×0.01）；引擎默认 10%（= 0.1 / 刻）")
         self.sp_grav.valueChanged.connect(self._rebuild)
         top.addWidget(QLabel("重力"))
         top.addWidget(self.sp_grav)
@@ -2697,7 +3091,7 @@ class AttackPreview(QWidget):
 
     def gravity(self):
         g = self.sp_grav.value()
-        return (g / 1000.0) if g > 0 else None
+        return (g / 100.0) if g > 0 else None
 
     # ---------------- 重置 / 播放 ----------------
     def reset(self):
