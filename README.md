@@ -125,7 +125,6 @@ Chinese version only, temporally.
 
 | 按键 | 作用 |
 | --- | --- |
-
 | `←` / `→` | 上一帧 / 下一帧 |
 | `Home` / `End` | 第一帧 / 最后一帧 |
 | `Esc` | 关闭窗口 |
