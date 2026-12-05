@@ -35,7 +35,7 @@ from sprite_ui import (CanvasPanel, CanvasWidget, PaletteGrid, ProjectPanel,
 
 MAGIC = b"FGP1"
 EXT = ".fgp"
-APP_TITLE = "Mo改OpenBOR编辑器（OpenBoR MoDefine）v1.0"
+APP_TITLE = "Mo改OpenBOR编辑器（OpenBoR MoDefine）v1.1"
 
 # 界面西文字体：Windows 中文环境的缺省字体是宋体系，英文和数字也拿它画，
 # 笔画糊成一团。这里把**缺省字体**换成 Times New Roman —— 中文字符它里
