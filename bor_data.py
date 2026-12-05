@@ -489,7 +489,7 @@ _ENEMY_ONLY_ANIMS = {"upper"}
 _HEADER_MIN = {
     "nomove": 2, "jumpmove": 1, "walkoffmove": 2, "throw": 2, "noquake": 2,
     "hitenemy": 2, "stealth": 2, "attackthrottle": 2, "boomerangvalues": 2,
-    "remap": 2, "hmap": 2, "komap": 2, "makeinv": 1, "risetime": 2,
+    "remap": 2, "hmap": 2, "komap": 2, "makeinv": 1, "risetime": 1,
     "riseinv": 1, "weaploss": 2, "score": 1, "secret": 2, "defense": 2,
     "running": 1, "mpset": 1, "edelay": 1, "dust": 1, "parrow": 1,
     "parrow3": 1, "parrow4": 1,
@@ -1050,7 +1050,7 @@ class ModelsTxt:
     def add_entity(self, name, rel):
         """往 models.txt 末尾加一行 `load {name} {rel}` 并写盘。
 
-        rel 是相对 data 目录的正斜杠路径。已有同名实体时返回 False（不重复加）。
+        rel 是 models.txt 中的正斜杠路径（通常 data/chars/...）。已有同名实体时返回 False（不重复加）。
         写盘成功后 entities 列表同步刷新。
         """
         rel = rel.replace("\\", "/")
@@ -1079,6 +1079,46 @@ class ModelsTxt:
         except Exception:
             return False
         self.entities.append(("load", name, rel))
+        return True
+
+    def set_entity_kind(self, name, kind):
+        """切换同名注册行的 load / know，保留其余文字与原始换行。
+
+        只替换行首命令 token；写盘成功后才同步内存里的 entities。
+        文件不存在、没有匹配项或写盘失败时返回 False。
+        """
+        kind = str(kind or "").lower()
+        key = (name or "").strip().lower()
+        if kind not in ("load", "know") or not key:
+            return False
+        try:
+            with open(self.path, "r", encoding="utf-8", errors="replace",
+                      newline="") as fp:
+                text = fp.read()
+        except Exception:
+            return False
+        out, hit, changed = [], False, False
+        for raw in text.splitlines(True):
+            code, _ = split_comment(raw)
+            t = code.split()
+            if len(t) >= 3 and t[0].lower() in ("load", "know") \
+                    and t[1].lower() == key:
+                hit = True
+                if t[0].lower() != kind:
+                    start = len(code) - len(code.lstrip(" \t"))
+                    raw = raw[:start] + kind + raw[start + len(t[0]):]
+                    changed = True
+            out.append(raw)
+        if not hit:
+            return False
+        if changed:
+            try:
+                with open(self.path, "w", encoding="utf-8", newline="") as fp:
+                    fp.write("".join(out))
+            except Exception:
+                return False
+        self.entities = [(kind if n.lower() == key else old, n, rel)
+                         for old, n, rel in self.entities]
         return True
 
     def has_entity(self, name):
@@ -2110,10 +2150,13 @@ class LevelsTxt:
             idx = max(idx, st[0] + 1)
         return idx
 
-    def add_file(self, block, relpath):
-        """给 set 加一条 file 行（relpath 写成相对 data 的路径），
-        返回新的 LevelRef。"""
-        idx = self._set_insert_idx(block)
+    def add_file(self, block, relpath, after=None):
+        """给 set 加一条 file 行；after 给定时固定插到该关卡后面。"""
+        if after is not None and 0 <= after.line < len(self.lines) \
+                and self.lines[after.line].cmd() == "file":
+            idx = after.line + 1
+        else:
+            idx = self._set_insert_idx(block)
         self.lines.insert(idx, Line(canon("file", [relpath],
                                           self._file_sep())))
         self._parse()
@@ -2121,6 +2164,46 @@ class LevelsTxt:
             if e.line == idx:
                 return e
         return None
+
+    def _entry_indices(self, e):
+        """一条关卡的 file 及其专属 branch / z 行（设置随关卡走）。"""
+        if e is None or not (0 <= e.line < len(self.lines)):
+            return []
+        idxs = [e.line]
+        for k, cmd in ((e.z_line, "z"), (e.branch_line, "branch")):
+            if k is not None and 0 <= k < len(self.lines) \
+                    and self.lines[k].cmd() == cmd:
+                idxs.append(k)
+        return sorted(set(idxs))
+
+    def duplicate_entry(self, e):
+        """在原关卡后复制 file + branch + z，返回新的 LevelRef。"""
+        idxs = self._entry_indices(e)
+        if not idxs:
+            return None
+        copied = [Line(self.lines[i].raw) for i in idxs]
+        at = e.line + 1
+        self.lines[at:at] = copied
+        self._parse()
+        file_line = at + idxs.index(e.line)
+        return next((x for x in self.entries if x.line == file_line), None)
+
+    def move_entry(self, e, target, after=False):
+        """把关卡连同 branch / z 移到 target 前或后，支持跨 set。"""
+        src = self._entry_indices(e)
+        dst = self._entry_indices(target)
+        if not src or not dst or e.line == target.line:
+            return e
+        at = target.line + 1 if after else dst[0]
+        moved = [Line(self.lines[i].raw) for i in src]
+        file_offset = src.index(e.line)
+        for i in sorted(src, reverse=True):
+            del self.lines[i]
+        at -= sum(1 for i in src if i < at)
+        self.lines[at:at] = moved
+        self._parse()
+        file_line = at + file_offset
+        return next((x for x in self.entries if x.line == file_line), None)
 
     def add_sub(self, block, cmd, args):
         """往 set 末尾插一条额外子段（branch / scene / next / end…），
@@ -2132,12 +2215,10 @@ class LevelsTxt:
 
     def del_entry(self, e):
         """删掉一条关卡记录：连带只属于它的 branch / z 行。"""
-        doomed = [e.line]
-        for k in (e.z_line, e.branch_line):
-            if k is not None and 0 <= k < len(self.lines) \
-                    and k != e.line:
-                doomed.append(k)
-        for i in sorted(set(doomed), reverse=True):
+        doomed = self._entry_indices(e)
+        if not doomed:
+            return
+        for i in sorted(doomed, reverse=True):
             del self.lines[i]
         self._parse()
 
