@@ -2107,7 +2107,8 @@ class OpenBorPanel(QWidget):
         self.lbl_txt_dirty.setText("")
         self.lbl_dirty.setText("")
         self.timeline.clear_cache()
-        self._refresh_all()
+        # 磁盘文件已变化：浅 + 深一起重做，并整份替换旧深度快照。
+        self.recheck_current_entity()
         self._undo_reset()
         self._status_tip("已从磁盘重载 TXT。")
 
@@ -2500,8 +2501,10 @@ class OpenBorPanel(QWidget):
             QMessageBox.warning(self, "重读失败", str(ex))
         self.dirty = False                   # 再以这份文本立为新基准
         self.timeline.clear_cache()
-        self._refresh_all()
-        self._update_scan_cache_current()   # 文本保存也同步扫描缓存
+        self._update_scan_cache_current()   # 先同步 sub / 动画标记等元数据
+        # 保存使文件指纹变化：不能只做浅检错让旧深度结果失效后消失，
+        # 必须立刻浅 + 深重跑；修好的项删除，未修的项保留。
+        self.recheck_current_entity()
         self._undo_reset()         # 文本另存了一份，撤销栈作废
         return True
 
@@ -2530,7 +2533,7 @@ class OpenBorPanel(QWidget):
         self._on_txt_changed()
 
     def save_hotkey(self):
-        """Ctrl+S：在 OpenBOR 编辑器里保存当前角色 TXT（有改动必弹确认）。"""
+        """Ctrl+S：直接保存当前角色 TXT，不再弹确认框。"""
         if self.doc is None:
             return
         if self._cmp_mode:
@@ -2540,12 +2543,6 @@ class OpenBorPanel(QWidget):
             # （右侧文本此时与文档一致，存它就是存文档）。
             if not self._txt_modified() and not self.dirty:
                 return                      # 无改动：不弹任何提示
-            r = QMessageBox.question(
-                self, "保存确认",
-                f"将把修改写回：\n{self.doc.path}\n\n是否继续？",
-                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
-            if r != QMessageBox.Yes:
-                return
             self.save_text()
             return
         if not self.dirty:
@@ -3024,10 +3021,20 @@ class OpenBorPanel(QWidget):
                                                    for x in loaders)
         return "被别的实体 load（加载者暂未被扫描到）"
 
+    def _entity_kind(self, name):
+        """注册名当前在 models.txt 里的 load / know 状态。"""
+        if self.models is not None:
+            key = str(name or "").lower()
+            for kind, n, _rel in self.models.entities:
+                if n.lower() == key:
+                    return kind
+        return ""
+
     def _ent_item(self, i):
-        """按实体下标生成列表项（颜色反映错误/警告，UserRole 存下标）。"""
+        """按实体下标生成列表项；load 加星号，know 保持原名。"""
         name, path, issues = self.entities[i]
-        it = QListWidgetItem(name)
+        label = "* " + name if self._entity_kind(name) == "load" else name
+        it = QListWidgetItem(label)
         errs = [m for s, m, _ in issues if s == ERR]
         warns = [m for s, m, _ in issues if s == WARN]
         if errs:
@@ -3049,7 +3056,7 @@ class OpenBorPanel(QWidget):
 
     # ---------------- 列表右键菜单 ----------------
     def _ent_ctx(self, pos):
-        """实体列表右键：删除 / 替换定义文件 / 在索引图编辑器打开。"""
+        """实体列表右键：切换 load/know、删除、替换定义文件等。"""
         it = self.ent_list.itemAt(pos)
         if it is None:
             return
@@ -3057,17 +3064,42 @@ class OpenBorPanel(QWidget):
         if not isinstance(i, int) or not (0 <= i < len(self.entities)):
             return
         name = self.entities[i][0]
+        kind = self._entity_kind(name)
         m = QMenu(self)
+        a_kind = None
+        if kind in ("load", "know"):
+            target = "know" if kind == "load" else "load"
+            a_kind = m.addAction("切换为" + target)
         a_del = m.addAction(f"删除该实体（{name}）")
         a_repl = m.addAction("替换实体定义文件…")
         a_open = m.addAction("在索引图编辑器打开")
         act = m.exec_(self.ent_list.viewport().mapToGlobal(pos))
-        if act is a_del:
+        if act is a_kind and a_kind is not None:
+            self.toggle_entity_kind(i)
+        elif act is a_del:
             self.del_entity(i)
         elif act is a_repl:
             self.replace_entity_file(i)
         elif act is a_open:
             self._open_in_sprite(self._entity_frame_paths(i), name)
+
+    def toggle_entity_kind(self, i):
+        """把第 i 个注册实体在 load / know 间切换，并同步列表与缓存。"""
+        if self.models is None or not (0 <= i < len(self.entities)):
+            return False
+        name = self.entities[i][0]
+        old = self._entity_kind(name)
+        if old not in ("load", "know"):
+            return False
+        new = "know" if old == "load" else "load"
+        if not self.models.set_entity_kind(name, new):
+            QMessageBox.warning(self, "切换 load/know",
+                                "写入 models.txt 失败，实体状态未改变。")
+            return False
+        self._rebuild_ent_list()
+        self._write_scan_cache()
+        self._status_tip("已把 %s 切换为%s" % (name, new))
+        return True
 
     def _anim_ctx(self, pos):
         """动画列表右键：删除该动画 / 在索引图编辑器打开（这条动画的帧）。"""
@@ -3380,14 +3412,17 @@ class OpenBorPanel(QWidget):
             sb.showMessage(msg, 4000)
 
     def _ent_rel(self, path):
-        """绝对路径 → 相对 data 目录的 models.txt 写法（正斜杠）。
-        在 data 目录之外返回 None。"""
+        """绝对路径 → models.txt 的 data/... 写法（正斜杠）。
+
+        OpenBOR 的注册路径从 data 开始；旧的 chars/... 注册仍可由
+        root_dirs 中的 data 目录兼容读取。在 data 目录之外返回 None。
+        """
         try:
             rel = os.path.relpath(path, self.data_dir)
         except ValueError:
             return None
         rel = rel.replace(os.sep, "/")
-        return None if rel.startswith("..") else rel
+        return None if rel == ".." or rel.startswith("../") else "data/" + rel
 
     def _register_entity(self, name, path):
         """实体 txt + models.txt 行都已就绪：加进列表、检错、选中它。"""
@@ -5712,24 +5747,17 @@ class OpenBorPanel(QWidget):
         # 保证写出去的就是屏幕上看到的。
         if self._cmp_mode:
             self._sync_text_to_doc()
-        r = QMessageBox.question(
-            self, "保存确认",
-            f"将把修改写回：\n{self.doc.path}\n\n是否继续？",
-            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
-        if r != QMessageBox.Yes:
-            return
         try:
             self.doc.save()
         except Exception as ex:
             QMessageBox.warning(self, "保存失败", str(ex))
             return
         self.dirty = False
-        issues = validate_entity(self.doc, self.models, self.root_dirs)
-        self._apply_validation_colors(issues)
         self.timeline.clear_cache()
-        self._undo_seal()          # 保存前把未封口的改动收成一条记录
-        self._refresh_all()
-        self._update_scan_cache_current()   # 扫描缓存跟着这次保存走
+        self._undo_seal()          # 把未封口的改动收成一条撤销记录
+        self._update_scan_cache_current()   # 先同步 sub / 动画标记等元数据
+        # 文件变化后的统一入口：完整浅 + 深检错，不能用浅检错覆盖旧结果。
+        self.recheck_current_entity()
         # 写完不再弹「保存完成」：状态栏轻提示即可
         self._status_tip("已写回 TXT。")
 
@@ -5761,4 +5789,7 @@ class OpenBorPanel(QWidget):
         else:
             if not self._load_entity_row(self._ent_order[row]):
                 self._refresh_all()
+        # 无论是从当前 doc 还是列表记录重载，磁盘指纹都已可能变化；
+        # 统一重跑浅 + 深，旧快照中已修复 / 未修复的问题按新结果替换。
+        self.recheck_current_entity()
         self._undo_reset()         # 重载 = 换了一份文本，撤销栈作废
