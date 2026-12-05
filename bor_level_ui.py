@@ -8,7 +8,7 @@
 import os
 import difflib
 
-from PyQt5.QtCore import QEvent, QPointF, QRectF, Qt
+from PyQt5.QtCore import QEvent, QPointF, QRect, QRectF, Qt
 from PyQt5.QtGui import (QBrush, QColor, QCursor, QFont, QFontMetrics,
                          QPainter, QPen, QPixmap, QPolygonF, QTextCursor)
 from PyQt5.QtWidgets import (QAbstractItemView, QApplication, QCheckBox,
@@ -16,8 +16,8 @@ from PyQt5.QtWidgets import (QAbstractItemView, QApplication, QCheckBox,
                              QFileDialog, QFormLayout, QGroupBox, QHBoxLayout,
                              QHeaderView, QInputDialog, QLabel, QLineEdit,
                              QMenu, QMessageBox,
-                             QPushButton, QSpinBox, QSplitter, QTableWidget,
-                             QTableWidgetItem, QTextEdit, QToolTip,
+                             QPushButton, QSpinBox, QSplitter, QStyledItemDelegate,
+                             QTableWidget, QTableWidgetItem, QTextEdit, QToolTip,
                              QTreeWidget, QTreeWidgetItem, QVBoxLayout,
                              QWidget)
 
@@ -82,6 +82,104 @@ class LevelHighlighter(BorHighlighter):
         if w in LEVEL_FIELD_KWS:
             return "header"            # 蓝色：coords / at / health …
         return None
+
+
+# ============================================================ 关卡树拖动柄
+class LevelTreeDelegate(QStyledItemDelegate):
+    """只在真正的关卡条目右端画 ≡；设置子节点不显示拖动柄。"""
+
+    def paint(self, painter, option, index):
+        super().paint(painter, option, index)
+        if index.data(Qt.UserRole + 1) != "level":
+            return
+        r = QRect(option.rect)
+        r.setLeft(r.right() - LevelTreeWidget.HANDLE_WIDTH + 1)
+        painter.save()
+        painter.setPen(QColor(105, 115, 125))
+        painter.drawText(r, Qt.AlignCenter, "≡")
+        painter.restore()
+
+
+class LevelTreeWidget(QTreeWidget):
+    """关卡树：只有按住条目右端 ≡ 才能拖动，拖放交给数据层排序。"""
+
+    HANDLE_WIDTH = 28
+
+    def __init__(self, panel):
+        super().__init__(panel)
+        self.panel = panel
+        self._press_handle = False
+        self._drag_ref = None
+        self._level_delegate = LevelTreeDelegate(self)
+        self.setItemDelegate(self._level_delegate)
+        self.setDragEnabled(True)
+        self.setAcceptDrops(True)
+        self.viewport().setAcceptDrops(True)
+        self.setDragDropMode(QAbstractItemView.InternalMove)
+        self.setDefaultDropAction(Qt.MoveAction)
+        self.setDropIndicatorShown(True)
+
+    def handle_rect(self, item):
+        if item is None or item.data(0, Qt.UserRole + 1) != "level":
+            return QRect()
+        r = self.visualRect(self.indexFromItem(item, 0))
+        if not r.isValid():
+            return QRect()
+        r.setLeft(r.right() - self.HANDLE_WIDTH + 1)
+        return r
+
+    def can_start_drag(self, item, pos):
+        return self.handle_rect(item).contains(pos)
+
+    def mousePressEvent(self, e):
+        self._press_handle = bool(
+            e.button() == Qt.LeftButton
+            and self.can_start_drag(self.itemAt(e.pos()), e.pos()))
+        super().mousePressEvent(e)
+
+    def mouseMoveEvent(self, e):
+        if e.buttons() == Qt.NoButton:
+            over = self.can_start_drag(self.itemAt(e.pos()), e.pos())
+            self.viewport().setCursor(
+                Qt.OpenHandCursor if over else Qt.ArrowCursor)
+        super().mouseMoveEvent(e)
+
+    def mouseReleaseEvent(self, e):
+        self._press_handle = False
+        super().mouseReleaseEvent(e)
+
+    def startDrag(self, supported_actions):
+        it = self.currentItem()
+        # mousePress 已精确判断按下坐标；这里再确认条目类型，防止从
+        # 文本区域、set 节点或设置子节点开始拖动。
+        if not self._press_handle or it is None \
+                or it.data(0, Qt.UserRole + 1) != "level":
+            return
+        data = it.data(0, Qt.UserRole)
+        if not data or data[0] != "file":
+            return
+        self._drag_ref = data[1]
+        self._press_handle = False
+        super().startDrag(supported_actions)
+
+    def dropEvent(self, e):
+        source = self._drag_ref
+        self._drag_ref = None
+        self._press_handle = False
+        target_item = self.itemAt(e.pos())
+        target_data = (target_item.data(0, Qt.UserRole)
+                       if target_item is not None else None)
+        if source is None or not target_data or target_data[0] != "file" \
+                or target_item.data(0, Qt.UserRole + 1) != "level":
+            e.ignore()
+            return
+        r = self.visualRect(self.indexFromItem(target_item, 0))
+        after = e.pos().y() >= r.center().y()
+        if self.panel.move_level_entry(source, target_data[1], after=after):
+            e.setDropAction(Qt.MoveAction)
+            e.accept()
+        else:
+            e.ignore()
 
 
 # ============================================================ 关卡画布
@@ -2378,8 +2476,8 @@ class LevelPanel(QWidget):
             self.del_set_current)
         self.btn_newlvl = make_btn(
             "icons8-add.png",
-            "新建 level：给当前选中的 set 加一条 file：\n"
-            "在 levels 文件夹里选一个 txt，或输入新名字建一个空关卡",
+            "添加关卡：选择一个已有的关卡 TXT，导入当前 set\n"
+            "（关卡条目右键「添加 → 新关卡」会插到该条目后面）",
             self.new_level)
         self.btn_save_lv = make_btn(
             "icons8-save-48.png",
@@ -2389,9 +2487,17 @@ class LevelPanel(QWidget):
         for w in (self.btn_load, self.btn_newset, self.btn_delset,
                   self.btn_newlvl, self.btn_save_lv):
             row.addWidget(w)
+        # 保存按钮右侧固定留位：少数没有静默写回的 levels.txt 改动在这里
+        # 显示「未保存」；常态为空，但不会挤动左边的一排图标。
+        self.lbl_levels_dirty = QLabel("")
+        self.lbl_levels_dirty.setFixedWidth(64)
+        self.lbl_levels_dirty.setAlignment(Qt.AlignCenter)
+        self.lbl_levels_dirty.setProperty("role", "warnText")
+        self.lbl_levels_dirty.setToolTip("levels.txt 有尚未写回磁盘的改动")
+        row.addWidget(self.lbl_levels_dirty)
         row.addStretch(1)
         lv.addLayout(row)
-        self.tree_levels = QTreeWidget()
+        self.tree_levels = LevelTreeWidget(self)
         self.tree_levels.setColumnCount(1)
         self.tree_levels.setHeaderHidden(True)
         self.tree_levels.setToolTip(
@@ -2400,7 +2506,8 @@ class LevelPanel(QWidget):
             "· 双击：关卡＝编辑 branch / z；scene 子段＝改路径\n"
             "· set 节点右键：删除 set / 修改设置\n"
             "· 结构子段（next / end / scene）右键：删除该字段\n"
-            "· 关卡条目右键：删除该条记录")
+            "· 关卡条目右键：新关卡 / 复制 / 删除 / 添加结构字段\n"
+            "· 只拖动关卡条目右端的 ≡ 手柄调整顺序，branch / z 随关卡走")
         self.tree_levels.setContextMenuPolicy(Qt.CustomContextMenu)
         self.tree_levels.customContextMenuRequested.connect(
             self._on_levels_ctx)
@@ -2459,6 +2566,7 @@ class LevelPanel(QWidget):
         # 放大且完整显示，并把框摆到画面正中心。
         self.btn_fit = QPushButton("恢复显示")
         self.btn_fit.setToolTip(
+            "恢复显示（快捷键 Q，画布有焦点时同样可用）\n"
             "普通模式：把整条关卡缩到刚好铺满画布。\n"
             "画面框模式：把画面框范围尽可能放大并完整显示，且框居中")
         self.btn_fit.clicked.connect(self.restore_view)
@@ -2898,7 +3006,9 @@ class LevelPanel(QWidget):
             """
             self.tree_levels.blockSignals(True)
             try:
-                self._select_entry(self._cur_path)
+                self._select_entry(
+                    self._cur_path,
+                    self.doc.ref if self.doc is not None else None)
             finally:
                 self.tree_levels.blockSignals(False)
 
@@ -2911,7 +3021,7 @@ class LevelPanel(QWidget):
             return
         e = data[1]
         # 有未保存的修改：切换前问一句（保存 / 放弃 / 取消）
-        if self.doc is not None and e.path != self._cur_path and self._dirty():
+        if self.doc is not None and e is not self.doc.ref and self._dirty():
             r = QMessageBox.question(
                 self, "未保存的修改",
                 "当前关卡有未保存的修改。\n\n"
@@ -3051,8 +3161,10 @@ class LevelPanel(QWidget):
             self._apply_video_defaults()
             try:                 # apply_z 当时已写盘的话，撤销也要写回去
                 self.levels.save()
+                self._levels_saved = self.levels.to_text()
             except Exception:
                 pass
+            self._refresh_levels_btn()
             if d is not None:
                 d.ref = None
                 for x in self.levels.entries:
@@ -3075,15 +3187,16 @@ class LevelPanel(QWidget):
         """set 节点 / 结构子段：能看见、能右键，但不能被选成当前关卡。"""
         it.setFlags(Qt.ItemIsEnabled)
 
-    def _select_entry(self, path):
-        """把树里的当前项切到 path 这条关卡上（不触发 on_level_picked）。"""
+    def _select_entry(self, path, ref=None):
+        """选中指定关卡；ref 给定时按对象身份区分同路径的复制条目。"""
         tv = self.tree_levels
         for r in range(tv.topLevelItemCount()):
             root = tv.topLevelItem(r)
             for k in range(root.childCount()):
                 it = root.child(k)
                 d = it.data(0, Qt.UserRole)
-                if d and d[0] == "file" and d[1].path == path:
+                if d and d[0] == "file" and d[1].path == path \
+                        and (ref is None or d[1] is ref):
                     tv.setCurrentItem(it)
                     tv.scrollToItem(it)
                     return it
@@ -3106,6 +3219,7 @@ class LevelPanel(QWidget):
         self._refresh_levels_btn()       # 列表一变就顺带更新“保存列表”状态
         tv.blockSignals(True)
         cur_path = self._cur_path
+        cur_ref = self.doc.ref if self.doc is not None else None
         tv.clear()
         # 没有 set 的关卡（写在文件开头、set 之前的）挂到一个伪根下
         has_orphan = any(not e.set_name for e in self.levels.entries)
@@ -3144,6 +3258,7 @@ class LevelPanel(QWidget):
                               + (f"\nset: {e.set_name}" if e.set_name else "")
                               + "\n双击：编辑 branch / z 范围")
                 it.setData(0, Qt.UserRole, ("file", e))
+                it.setData(0, Qt.UserRole + 1, "level")
                 bits = []
                 if e.branch:
                     bits.append(f"branch　{e.branch}")
@@ -3156,7 +3271,10 @@ class LevelPanel(QWidget):
                     # 复用 ("file", e)：双击子节点也能弹关卡设置窗口
                     sub.setData(0, Qt.UserRole, ("file", e))
                     self._non_sel(sub)
-                if e.path == cur_path:
+                if e.path == cur_path and (cur_ref is None or e is cur_ref
+                                           or sel is None):
+                    # 同路径可能有多份复制记录：优先精确匹配当前 LevelRef，
+                    # 找不到时才保留第一份作为兼容回退。
                     sel = it
             elif c in ("scene", "end", "next"):
                 # 结构子段：不是关卡，列出来只是让结构一眼看清；
@@ -3188,6 +3306,7 @@ class LevelPanel(QWidget):
             return
         m = QMenu(self)
         add_menu = None
+        a_copy = a_new = None
         if data[0] == "set":
             b = self.levels.block_by_name(data[1])
             if b is None:
@@ -3199,10 +3318,12 @@ class LevelPanel(QWidget):
             a_edit = None
         else:
             a_del = m.addAction("删除这条关卡记录")
+            a_copy = m.addAction("复制")
             a_edit = None
             # #148 关卡条目：加「添加」子菜单。next / end / scene 是
             # levels.txt 里 set 块的结构字段，不是关卡 TXT 本身。
             add_menu = QMenu("添加", m)
+            a_new = add_menu.addAction("新关卡")
             for cmd in ("next", "end", "scene"):
                 a = add_menu.addAction(cmd)
                 a.setData(cmd)
@@ -3217,6 +3338,10 @@ class LevelPanel(QWidget):
                 self._del_sub_line(data[1], data[2])
             else:
                 self._del_level_entry(data[1])
+        elif act is a_copy:
+            self.duplicate_level(data[1])
+        elif act is a_new:
+            self.new_level(after=data[1])
         elif a_edit is not None and act is a_edit:
             self._edit_set_settings(self.levels.block_by_name(data[1]))
         elif add_menu is not None and act.data() in ("next", "end", "scene"):
@@ -3300,22 +3425,30 @@ class LevelPanel(QWidget):
         f.addRow(bb)
         if dlg.exec_() != QDialog.Accepted:
             return
+        was_current = self.doc is not None and self.doc.ref is e
         self._snapshot()
         br = ed_branch.text().strip()
+        file_line = e.line
         if e.branch_line is not None and 0 <= e.branch_line < len(L.lines) \
                 and L.lines[e.branch_line].cmd() == "branch":
             if br:
                 bl.write_line(L.lines[e.branch_line], "branch", [br])
             else:
                 del L.lines[e.branch_line]
+                if e.branch_line < file_line:
+                    file_line -= 1
         elif br:
             L.lines.insert(e.line, bl.Line(bl.canon("branch", [br], "\t")))
+            file_line += 1
         L._parse()
-        e2 = next((x for x in L.entries if x.path == e.path), None)
+        # 同路径复制记录不能按 path 猜；branch 增删时同步修正 file 行号。
+        e2 = next((x for x in L.entries if x.line == file_line), None)
+        final_ref = e2
         if e2 is not None:
             L.set_entry_z(e2, sp_zmin.value(), sp_zmax.value(),
                           sp_bgh.value())
-        self._levels_edited()
+            final_ref = next((x for x in L.entries if x.line == e2.line), e2)
+        self._levels_edited(current_ref=final_ref if was_current else None)
 
     def _edit_sub_line(self, li, cmd):
         """scene 等结构子段双击：改它的参数（scene 就是 txt 路径）。"""
@@ -3414,11 +3547,12 @@ class LevelPanel(QWidget):
                 self.tree_levels.setCurrentItem(it)
         self.status_tip(f"已删除 set {b.name}")
 
-    def _levels_edited(self):
-        """levels.txt 改完的统一收尾：写盘 + 重建树 + 重新挂上 doc.ref。
+    def _levels_edited(self, current_ref=None):
+        """levels.txt 改完的统一收尾：静默写盘、重建树、重挂 doc.ref。
 
-        行号全变了：所有 LevelRef / SetBlock 都是新建的，所以当前关卡
-        的记录要按路径重新找回来。
+        current_ref 用于复制 / 拖动后的精确记录；同一路径有多份时不能只按
+        path 找回，否则当前关卡会悄悄切到另一份。成功写盘后同步存盘基线，
+        保存按钮右边的「未保存」标记不会误报。
         """
         L = self.levels
         if L is None:
@@ -3426,16 +3560,22 @@ class LevelPanel(QWidget):
         try:
             L.save()
         except Exception as ex:
+            self._refresh_levels_btn()
             QMessageBox.warning(self, "写入失败", str(ex))
             return
+        self._levels_saved = L.to_text()
         self._apply_video_defaults()
+        if self.doc is not None and current_ref is not None:
+            self.doc.ref = current_ref
+            self._cur_path = current_ref.path
         path = self._cur_path
         self._refresh_level_list()
-        if self.doc is not None:
+        if self.doc is not None and current_ref is None:
             for x in L.entries:
                 if x.path == path:
                     self.doc.ref = x
                     break
+        self._refresh_levels_btn()
 
     def _edit_set_setting(self, b, cmd):
         if b is None:
@@ -3549,14 +3689,18 @@ class LevelPanel(QWidget):
         self.status_tip(f"已新建 set {b.name if b else name}"
                         "（右键可加 lives / credits 等设置）")
 
-    def new_level(self):
-        """给当前 set 加一条 file：选 levels 文件夹里的 txt，或新建空的。"""
+    def new_level(self, after=None):
+        """导入一个已有 TXT；after 给定时固定插到该关卡后面。"""
+        # 工具栏 clicked 会传 checked=False，它不是右键传来的 LevelRef。
+        if not isinstance(after, bl.LevelRef):
+            after = None
         L = self.levels
         if L is None:
             self.status_tip("先载入 levels.txt")
             return
-        b = self._cur_set_block()
-        if b is None:
+        b = ((L.block_by_name(after.set_name) if after.set_name else None)
+             if after is not None else self._cur_set_block())
+        if b is None and after is None:
             self.status_tip("先新建一个 set")
             return
         root = os.path.dirname(self.levels_path or "")
@@ -3567,30 +3711,56 @@ class LevelPanel(QWidget):
             if p:
                 ddir = os.path.dirname(p)
                 break
-        p, _ = QFileDialog.getSaveFileName(
-            self, "选择或新建关卡 txt", ddir,
+        # 这里是「导入已有关卡」，不是「另存为」：用打开文件对话框，既不
+        # 创建空文件，也绝不会出现“是否替换已有文件”的确认。
+        p, _ = QFileDialog.getOpenFileName(
+            self, "选择要导入的关卡 txt", ddir,
             "关卡 txt (*.txt);;所有文件 (*)")
         if not p:
             return
-        if not os.path.exists(p):
-            try:
-                with open(p, "w", encoding="utf-8") as fp:
-                    fp.write("# 新建关卡\n")
-            except Exception as ex:
-                QMessageBox.warning(self, "新建失败", str(ex))
-                return
         try:
             rel = os.path.relpath(p, root).replace("\\", "/")
         except ValueError:                # 不同盘符：退回绝对路径
             rel = p.replace("\\", "/")
         self._snapshot()
-        e = L.add_file(b, rel)
+        e = L.add_file(b, rel, after=after)
         self._levels_edited()
         if e is not None:
             self._cur_path = ""
-            self.tree_levels.setCurrentItem(
-                self._select_entry(e.path) or self.tree_levels.currentItem())
-            self.status_tip(f"已把 {rel} 加进 set {b.name}")
+            self._select_entry(e.path, e)
+            where = b.name if b is not None else "（无 set）"
+            self.status_tip(f"已把 {rel} 加进 {where}")
+
+    def duplicate_level(self, e):
+        """在所选关卡后复制一份，branch / z 等专属设置一起复制。"""
+        L = self.levels
+        if L is None or not isinstance(e, bl.LevelRef):
+            return
+        was_current = self.doc is not None and self.doc.ref is e
+        self._snapshot()
+        old_line = e.line
+        new = L.duplicate_entry(e)
+        if new is None:
+            return
+        original = next((x for x in L.entries if x.line == old_line), None)
+        self._levels_edited(current_ref=original if was_current else None)
+        self._cur_path = ""
+        self._select_entry(new.path, new)   # 同路径也精确选中复制出来的那份
+        self.status_tip(f"已复制 {e.path}（含 branch / z 设置）")
+
+    def move_level_entry(self, e, target, after=False):
+        """拖动手柄落点：移动关卡及其设置，不弹任何确认或完成提示。"""
+        L = self.levels
+        if L is None or not isinstance(e, bl.LevelRef) \
+                or not isinstance(target, bl.LevelRef) or e.line == target.line:
+            return False
+        moving_current = self.doc is not None and self.doc.ref is e
+        self._snapshot()
+        moved = L.move_entry(e, target, after=after)
+        if moved is None:
+            return False
+        self._levels_edited(current_ref=moved if moving_current else None)
+        return True
 
     # ---------------- 属性表 ----------------
     def refresh_props(self):
@@ -3672,11 +3842,17 @@ class LevelPanel(QWidget):
             return
         self._levels_saved = self.levels.to_text()   # 已经落盘，清掉改动标记
         self._refresh_levels_btn()
-        # 重新定位到同一条记录（set_entry_z 会重建列表）
-        for k, x in enumerate(self.levels.entries):
-            if x.path == e.path:
+        # set_entry_z 重建所有 LevelRef；没有 z 时会在 file 前插行并
+        # 同步增加旧 e.line，所以先按行号精确找回，兼容同路径复制记录。
+        for x in self.levels.entries:
+            if x.line == e.line:
                 self.doc.ref = x
                 break
+        else:
+            for x in self.levels.entries:
+                if x.path == e.path:
+                    self.doc.ref = x
+                    break
         self.canvas.update()
         if not silent:
             self.status_tip("已写回 levels.txt（z 范围）。")
@@ -3980,6 +4156,12 @@ class LevelPanel(QWidget):
     def keyPressEvent(self, e):
         if e.modifiers() & Qt.ControlModifier and e.key() == Qt.Key_R:
             self.toggle_layout()
+            return
+        # Q 恢复显示：画布 keyPressEvent 会转发到这里，和点击按钮完全同路。
+        if e.key() == Qt.Key_Q and not e.modifiers() & (
+                Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier):
+            self.restore_view()
+            e.accept()
             return
         # W 开关画墙模式（和「画墙」按钮等价；再按一次退出）
         if e.key() == Qt.Key_W and not e.modifiers() & (
@@ -5053,10 +5235,6 @@ class LevelPanel(QWidget):
         d = self.doc
         if d is None:
             return
-        r = QMessageBox.question(
-            self, "保存", f"把修改写回：\n{d.path}\n\n是否继续？")
-        if r != QMessageBox.Yes:
-            return
         try:
             d.save()
         except Exception as ex:
@@ -5101,11 +5279,6 @@ class LevelPanel(QWidget):
         if getattr(self, "_levels_saved", None) == cur:
             self.status_tip("关卡列表没有改动")
             return
-        r = QMessageBox.question(
-            self, "保存关卡列表",
-            f"把关卡顺序表写回：\n{self.levels.path}\n\n是否继续？")
-        if r != QMessageBox.Yes:
-            return
         try:
             self.levels.save()
         except Exception as ex:
@@ -5121,14 +5294,17 @@ class LevelPanel(QWidget):
         4.4 起这是纯图标按钮，不能再往按钮上写「保存列表 *」文字。
         """
         b = getattr(self, "btn_save_lv", None)
-        if b is None:
-            return
         try:
             dirty = (self.levels is not None
                      and self.levels.to_text()
                      != getattr(self, "_levels_saved", None))
         except Exception:
             dirty = False
+        lab = getattr(self, "lbl_levels_dirty", None)
+        if lab is not None:
+            lab.setText("● 未保存" if dirty else "")
+        if b is None:
+            return
         b.setToolTip(
             "保存列表：把 levels.txt 的改动写回磁盘"
             + ("\n● 有未保存改动" if dirty else ""))
