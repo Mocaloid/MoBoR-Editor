@@ -1,29 +1,24 @@
 # -*- coding: utf-8 -*-
-"""OpenBOR 手册查看器（自带副本 + 目录 + 搜索）。
+"""OpenBOR 手册查看器（内容内嵌 + QTextBrowser 原生渲染）。
 
-数据位置：程序目录下 manual/OpenBORManual.html 与 manual/images/。
-优先用 QtWebEngine 渲染（保真、支持原图），缺失时退回 QTextBrowser。
+不再依赖外部 OpenBORManual.html / _view.html，也不再需要 QtWebEngine：
+手册正文由 manual_content.py 内嵌（gzip+base64），运行时解压后交给
+QTextBrowser 原生渲染，目录 + 搜索 + 缩放都走 Qt 原生控件。
 """
 import os
 import re
 import sys
 
-from PyQt5.QtCore import QUrl, Qt
-from PyQt5.QtGui import QDesktopServices
+from PyQt5.QtCore import Qt
+from PyQt5.QtGui import QColor, QFont, QTextCursor, QTextDocument
 from PyQt5.QtWidgets import (QHBoxLayout, QLabel, QLineEdit, QListWidget,
                              QListWidgetItem, QPushButton, QSplitter,
-                             QTextBrowser, QVBoxLayout, QWidget)
+                             QTextBrowser, QTextEdit, QVBoxLayout, QWidget)
 
-try:                                        # 首选：完整网页渲染
-    from PyQt5.QtWebEngineWidgets import QWebEngineView
-except Exception:                           # pragma: no cover
-    QWebEngineView = None
-# WebEngine 在无窗口的 offscreen 平台上会直接崩，这种情况下退回 QTextBrowser
-if os.environ.get("QT_QPA_PLATFORM") == "offscreen":
-    QWebEngineView = None
+from manual_content import body as _manual_body
 
-# 打包成 exe 后：manual 先找 exe 旁边（用户可自行替换 / 删除），
-# 找不到再用打包进 _internal 里的那份
+# 打包成 exe 后：images 先找 exe 旁边（用户可自行替换 / 删除），
+# 找不到再用打包进 _internal 里的那份。这里只用来解析 <img> 相对路径。
 if getattr(sys, "frozen", False):
     _BASES = [os.path.dirname(os.path.abspath(sys.executable)),
               os.path.dirname(os.path.abspath(__file__))]
@@ -32,14 +27,14 @@ else:
 MANUAL_DIR = next((os.path.join(b, "manual") for b in _BASES
                    if os.path.exists(os.path.join(b, "manual"))),
                   os.path.join(_BASES[-1], "manual"))
-SRC_HTML = os.path.join(MANUAL_DIR, "OpenBORManual.html")
-VIEW_HTML = os.path.join(MANUAL_DIR, "_view.html")
 
 # ---- 自制排版样式：比原始 wiki 页面清爽，层次更清楚 ----
+# 注意：QTextBrowser 只支持 CSS 子集；line-height 必须用 * 选择器
+# （body 上的 line-height 不会继承到子块），单位用百分比。
 PAGE_CSS = """
+* { line-height:175%; }
 body { margin:0; padding:0 0 60px 0; background:#f7f8fa; color:#24282e;
-       font-family:"Segoe UI","Microsoft YaHei",sans-serif; font-size:15px;
-       line-height:1.75; }
+       font-family:"Segoe UI","Microsoft YaHei",sans-serif; font-size:15px; }
 #page { max-width:1080px; margin:0 auto; background:#ffffff; padding:26px 44px 60px;
         box-shadow:0 1px 4px rgba(0,0,0,.10); }
 #top { border-bottom:3px solid #2f6db3; padding-bottom:10px; margin-bottom:18px; }
@@ -76,9 +71,8 @@ dd { margin:2px 0 2px 22px; }
 .catlinks, .mw-empty-elt { display:none; }
 """
 
-HEAD_RE = re.compile(r"<h([123])[^>]*>(.*?)</h\1>", re.S)
+HEAD_RE = re.compile(r"<h([123])([^>]*)>(.*?)</h\1>", re.S)
 ID_RE = re.compile(r'id="([^"]+)"')
-
 # ---- 「软件介绍」章节（插在手册章节之前，同层级）----
 INTRO_HTML = """
 <h1><span id="intro">软件介绍</span></h1>
@@ -102,7 +96,7 @@ INTRO_HTML = """
 <li>Github：<a href="https://github.com/Mocaloid/MoBoR-Editor">https://github.com/Mocaloid/MoBoR-Editor</a></li>
 <li>Bilibili 个人主页：<a href="https://space.bilibili.com/412584320">https://space.bilibili.com/412584320</a>（疑问与 BUG 反馈请私信）</li>
 </ul>
-<h1><span id="intro">OpenBOR 手册</span></h1>
+<h1><span id="manual">OpenBOR 手册</span></h1>
 """
 
 
@@ -110,32 +104,10 @@ def _strip_tags(s):
     return re.sub(r"<[^>]+>", "", s).strip()
 
 
-def _extract_body(html):
-    """从 MediaWiki 存档页里切出正文部分。"""
-    i = html.find('<div id="mw-content-text"')
-    if i < 0:
-        i = html.find('<div class="mw-parser-output"')
-    if i < 0:
-        i = 0
-    j = html.find('<div class="printfooter"')
-    for key in ('<div class="printfooter"', '<div id="catlinks"',
-                '<div class="catlinks"'):
-        p = html.find(key)
-        if p > 0:
-            j = p if j < 0 or p < j else j
-    if j <= i:
-        j = len(html)
-    body = html[i:j]
-    k = body.find('<div class="mw-parser-output"')
-    if k >= 0:
-        body = body[k:]
-    return body
-
-
 def _headings(body):
     """[(层级, 标题文本, 锚点id)]。"""
     out = []
-    for lvl, inner in HEAD_RE.findall(body):
+    for lvl, _attrs, inner in HEAD_RE.findall(body):
         if lvl == "3":
             continue
         txt = re.sub(r"\[edit\]$", "", _strip_tags(inner)).strip()
@@ -146,27 +118,31 @@ def _headings(body):
     return out
 
 
+def _inject_anchors(body):
+    """给每个带 id 的标题前补一个 <a name=…></a> 锚点。
+
+    QTextBrowser 的 scrollToAnchor 只认 <a name>，不认元素上的 id
+    （MediaWiki 标题的 id 都写在 <span> 上），所以这里给标题注入空锚点，
+    目录点击跳转才能在原生渲染下生效。
+    """
+    def repl(m):
+        lvl, attrs, inner = m.group(1), m.group(2), m.group(3)
+        ids = ID_RE.findall(inner)
+        a = '<a name="%s"></a>' % ids[0] if ids else ""
+        return "<h%s%s>%s%s</h%s>" % (lvl, attrs, a, inner, lvl)
+    return HEAD_RE.sub(repl, body)
+
+
 def build_page():
-    """生成带自排版式的 _view.html，返回 (html文本, 目录列表)。"""
-    try:
-        with open(SRC_HTML, "r", encoding="utf-8", errors="replace") as fp:
-            html = fp.read()
-    except OSError:
-        return None, []
-    body = _extract_body(html)
-    body = INTRO_HTML + body
+    """组合软件介绍 + 内嵌手册正文，返回 (html文本, 目录列表)。"""
+    body = INTRO_HTML + _manual_body()
     toc = _headings(body)
+    body = _inject_anchors(body)
     page = (
         '<!DOCTYPE html><html><head><meta charset="utf-8">'
         "<style>%s</style></head><body><div id=\"page\">"
-        '<div id="top">'
-        "</div>%s</div></body></html>"
+        '<div id="top"></div>%s</div></body></html>'
         % (PAGE_CSS, body))
-    try:
-        with open(VIEW_HTML, "w", encoding="utf-8") as fp:
-            fp.write(page)
-    except OSError:
-        pass
     return page, toc
 
 
@@ -179,27 +155,15 @@ class ManualWindow(QWidget):
         super().__init__(parent, Qt.Window)
         self.setWindowTitle("帮助")
         self.resize(1150, 800)
-        self.use_web = QWebEngineView is not None
         self._zoom = 1.0
+        self._matches = []          # [(start, end)] 所有匹配位置
+        self._match_idx = -1        # 当前高亮到第几个
+        self._last_find = ""        # 上次搜索的关键字
         page, toc = build_page()
         self.toc = toc
         self._build_ui()
-        if page is None:
-            self._set_html("<h2>手册缺失</h2><p>未找到 "
-                           "<code>manual/OpenBORManual.html</code>，"
-                           "请把手册文件放回该目录。</p>")
-            return
-        if self.use_web:
-            self.view.setUrl(QUrl.fromLocalFile(VIEW_HTML))
-        else:
-            self.view.setSearchPaths([MANUAL_DIR])
-            self.view.setHtml(page)
-
-    def _set_html(self, html):
-        if self.use_web:
-            self.view.setHtml(html)
-        else:
-            self.view.setHtml(html)
+        self.view.setSearchPaths([MANUAL_DIR])
+        self.view.setHtml(page)
 
     # ---- 界面 ----
     def _build_ui(self):
@@ -209,14 +173,13 @@ class ManualWindow(QWidget):
 
         bar = QHBoxLayout()
         bar.setSpacing(6)
-        if self.use_web:
-            for text, tip, fn in (("←", "后退", self._back),
-                                  ("→", "前进", self._forward)):
-                b = QPushButton(text)
-                b.setFixedWidth(34)
-                b.setToolTip(tip)
-                b.clicked.connect(fn)
-                bar.addWidget(b)
+        for text, tip, fn in (("←", "后退", self._back),
+                              ("→", "前进", self._forward)):
+            b = QPushButton(text)
+            b.setFixedWidth(34)
+            b.setToolTip(tip)
+            b.clicked.connect(fn)
+            bar.addWidget(b)
         for text, tip, z in (("A-", "缩小文字", -0.1), ("A+", "放大文字", 0.1)):
             b = QPushButton(text)
             b.setFixedWidth(38)
@@ -227,10 +190,20 @@ class ManualWindow(QWidget):
         self.ed_find.setPlaceholderText("搜索关键字，回车查找下一个…")
         self.ed_find.setClearButtonEnabled(True)
         self.ed_find.returnPressed.connect(self._find_next)
+        self.ed_find.textChanged.connect(self._on_find_text_changed)
         bar.addWidget(self.ed_find, 1)
         b_find = QPushButton("查找")
-        b_find.clicked.connect(self._find_next)
+        b_find.setToolTip("从头查找关键字")
+        b_find.clicked.connect(self._find_first)
         bar.addWidget(b_find)
+        b_prev = QPushButton("匹配上一条")
+        b_prev.setToolTip("跳到上一个匹配")
+        b_prev.clicked.connect(self._find_prev)
+        bar.addWidget(b_prev)
+        b_next = QPushButton("匹配下一条")
+        b_next.setToolTip("跳到下一个匹配")
+        b_next.clicked.connect(self._find_next)
+        bar.addWidget(b_next)
         root.addLayout(bar)
 
         sp = QSplitter(Qt.Horizontal)
@@ -248,18 +221,8 @@ class ManualWindow(QWidget):
         self.toc_list.itemClicked.connect(self._goto)
         sp.addWidget(self.toc_list)
 
-        self.view = QWebEngineView() if self.use_web else QTextBrowser()
-        if self.use_web:
-            try:
-                from PyQt5.QtWebEngineWidgets import QWebEnginePage
-                self.view.page().setLinkDelegationPolicy(
-                    QWebEnginePage.DelegateAllLinks)
-                self.view.page().linkClicked.connect(
-                    lambda url: QDesktopServices.openUrl(url))
-            except Exception:
-                pass   # 老版本不支持链接委托：链接在视图内打开
-        else:
-            self.view.setOpenExternalLinks(True)
+        self.view = QTextBrowser()
+        self.view.setOpenExternalLinks(True)
         sp.addWidget(self.view)
         sp.setSizes([250, 900])
         sp.setStretchFactor(0, 0)
@@ -275,39 +238,110 @@ class ManualWindow(QWidget):
         anchor = it.data(Qt.UserRole)
         if not anchor:
             return
-        if self.use_web:
-            self.view.page().runJavaScript(
-                "var e=document.getElementById('%s');"
-                "if(e){e.scrollIntoView({block:'start'});}" % anchor)
-        else:
-            self.view.scrollToAnchor(anchor)
+        self.view.scrollToAnchor(anchor)
         self.view.setFocus()
 
-    def _find_next(self):
+    def _collect_matches(self, t):
+        """收集文档里所有不区分大小写的匹配位置 [(start, end), ...]。"""
+        doc = self.view.document()
+        matches = []
+        if not t:
+            return matches
+        cur = QTextCursor(doc)
+        cur.movePosition(QTextCursor.Start)
+        tlow = t.lower()
+        while True:
+            # 用 QTextDocument.find 逐个找；不区分大小写
+            cur = doc.find(t, cur, QTextDocument.FindFlags())
+            if cur.isNull():
+                break
+            start, end = cur.selectionStart(), cur.selectionEnd()
+            if start == end:
+                break
+            matches.append((start, end))
+            cur.setPosition(end)
+        return matches
+
+    def _apply_marks(self, current=None):
+        """把匹配项全部标成黄底 + 红字加粗；current 是当前项下标。"""
+        doc = self.view.document()
+        sels = []
+        cur_start = None
+        for i, (start, end) in enumerate(self._matches):
+            c = QTextCursor(doc)
+            c.setPosition(start)
+            c.setPosition(end, QTextCursor.KeepAnchor)
+            sel = QTextEdit.ExtraSelection()
+            sel.cursor = c
+            is_cur = (i == current)
+            # 当前项用稍深的黄，其余统一亮黄；红字加粗
+            sel.format.setBackground(QColor(255, 200, 0) if is_cur
+                                     else QColor(255, 235, 59))
+            sel.format.setForeground(QColor(196, 24, 24))
+            sel.format.setFontWeight(QFont.Bold)
+            sels.append(sel)
+            if is_cur:
+                cur_start = start
+        self.view.setExtraSelections(sels)
+        if cur_start is not None:
+            c = QTextCursor(doc)
+            c.setPosition(cur_start)      # 只定位不选，选中由 ExtraSelection 呈现
+            self.view.setTextCursor(c)
+            self.view.ensureCursorVisible()
+
+    def _do_search(self, step):
+        """step: 1 = 下一个，-1 = 上一个，0 = 从头。"""
         t = self.ed_find.text().strip()
         if not t:
+            self._matches = []
+            self._match_idx = -1
+            self.view.setExtraSelections([])
             return
-        if self.use_web:
-            self.view.page().findText(t)
+        if t.lower() != self._last_find.lower():
+            self._last_find = t
+            self._matches = self._collect_matches(t)
+            self._match_idx = -1
+        if not self._matches:
+            self.view.setExtraSelections([])
+            self.lbl.setText("未找到 “%s”" % t)
+            return
+        if step == 0:
+            self._match_idx = 0
         else:
-            self.view.find(t)
+            self._match_idx = (self._match_idx + step) % len(self._matches)
+        self._apply_marks(self._match_idx)
+        self.lbl.setText("匹配 %d / %d" % (self._match_idx + 1,
+                                           len(self._matches)))
+
+    def _find_first(self):
+        self._do_search(0)
+
+    def _find_next(self):
+        self._do_search(1)
+
+    def _find_prev(self):
+        self._do_search(-1)
+
+    def _on_find_text_changed(self, txt):
+        """清空搜索框时同步清掉高亮与计数。"""
+        if not txt.strip():
+            self._matches = []
+            self._match_idx = -1
+            self._last_find = ""
+            self.view.setExtraSelections([])
+            self.lbl.setText("共 %d 个章节" % len(self.toc))
 
     def _zoom_by(self, d):
         self._zoom = min(2.4, max(0.5, round(self._zoom + d, 2)))
-        if self.use_web:
-            self.view.setZoomFactor(self._zoom)
-        else:
-            f = self.view.font()
-            f.setPointSizeF(max(8.0, 10.5 * self._zoom))
-            self.view.setFont(f)
+        f = self.view.font()
+        f.setPointSizeF(max(8.0, 10.5 * self._zoom))
+        self.view.setFont(f)
 
     def _back(self):
-        if self.use_web:
-            self.view.back()
+        self.view.backward()
 
     def _forward(self):
-        if self.use_web:
-            self.view.forward()
+        self.view.forward()
 
     def closeEvent(self, e):
         ManualWindow._opened = None
