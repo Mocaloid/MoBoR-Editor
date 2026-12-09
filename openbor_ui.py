@@ -47,8 +47,8 @@ SOUND_VOLUME = 0.4                    # 0.0~1.0；QMediaPlayer 用 int(x*100)
 
 from core import iu
 from bor_view import BorCanvas
-from bor_data import (MotionTrack, anim_has_attack, ci_key, spawn_frames,
-                        spawn_index)
+from bor_data import (MotionTrack, anim_has_attack, ci_key, delay_of,
+                      spawn_frames, spawn_index)
 from core import (ERR_BG, ERR_FG, FLASH_ADD, FLASH_DEL, FLASH_MOD,
                   MODE_BTN_QSS, MORE_BTN_QSS, QSS,
                   WARN_BG, WARN_FG, YELLOW_BG)
@@ -126,8 +126,10 @@ def _warn_bad_label(label):
 # 默认只保留最近 8 个 data 目录（可在 spriter_settings.json 里改 scan_cache_keep）
 SCAN_CACHE_VERSION = 1
 SCAN_CACHE_KEEP = 8
-SCAN_CACHE_DIR = os.path.join(os.path.dirname(SETTINGS_PATH),
-                              "bor_scan_cache")
+# 明确用绝对路径定位：以设置文件所在目录（源码模式=源码目录，打包后=exe 旁）为准，
+# 不依赖进程当前工作目录，避免从别处启动时找不到缓存目录。
+SCAN_CACHE_DIR = os.path.abspath(os.path.join(os.path.dirname(SETTINGS_PATH),
+                                              "bor_scan_cache"))
 
 
 def _norm_path(p):
@@ -191,7 +193,7 @@ from bor_data import (ERR, HEADER_CMDS, HEADER_MULTI_CMDS, WARN, Anim,
                      EntityDoc, Line, ModelsTxt, anim_is_slam, bor_dm,
                      canon_line, deep_validate, dm_sub_cmd, is_script_end,
                      is_script_start, resolve_frame_path, script_line_flags,
-                     validate_entity)
+                     split_comment, validate_entity)
 
 # 特殊攻击类型（替代 attack{#} 的独立命令）
 # ------------------------------------------------------------------
@@ -398,6 +400,7 @@ class OpenBorPanel(QWidget):
         self._bbox_clip = None        # BBox 复制 / 粘贴剪贴板
         self._atk_clip = None         # Attack 复制 / 粘贴剪贴板
         self._importing = False       # 正在扫描（防止重入）
+        self._abort_scan = False      # 中止载入：后续实体不再继续
         # ---- 动画显示增强 ----
         self._sim_gravity = None      # 跳跃重力；None = 按 jumpframe 初速自动定
         self._sim_imgs = {}           # 生成物 / 假人用的图片缓存（路径 → QImage）
@@ -486,6 +489,8 @@ class OpenBorPanel(QWidget):
         self.progress.setVisible(False)
         self.progress.setFixedHeight(8)
         self.progress.setTextVisible(False)
+        self.progress.setStyleSheet(
+            "QProgressBar::chunk { background-color: #4caf50; }")
         lv.addWidget(self.progress)
         lv.addWidget(_section("实体列表"))
         # 新建实体放在列表**上面**：图标按钮，和排序 / 刷新 / 深度检错一排
@@ -557,6 +562,14 @@ class OpenBorPanel(QWidget):
         # 「添加实体」（选已有 txt）不再列出按钮：注册新实体从上面的
         # 「新建实体」起步，或直接往 models.txt 里手写一行 load
         lv.addWidget(self.ent_list, 1)
+        # 中止载入：放在列表**下方**（上面已经没有空间了）
+        self.btn_abort = QPushButton("中止载入")
+        self.btn_abort.setToolTip(
+            "载入实体时按下：暂停载入并弹窗确认是否中止。\n"
+            "已载入的实体会保留，后续实体不再继续载入。\n"
+            "没有在载入时按下没有任何效果。")
+        self.btn_abort.clicked.connect(self._on_abort_import)
+        lv.addWidget(self.btn_abort)
         self.lbl_scan = QLabel("")
         self.lbl_scan.setProperty("role", "dim")
         self.lbl_scan.setWordWrap(True)
@@ -691,10 +704,10 @@ class OpenBorPanel(QWidget):
         for icon, fn, tip in (
                 ("icons8-add-image.png", self.add_frame,
                  "增加帧：在本帧后插新帧（可多选图片）"),
-                ("icons8-trash.png", self.del_frame, "删除帧：删除本帧"),
+                ("icons8-delete-image.png", self.del_frame, "删除帧：删除本帧"),
                 ("icons8-replace.png", self.replace_frame,
                  "替换帧：换本帧图片（只选一张；双击时间轴上的帧同效）"),
-                ("icons8-duplicate2.png", self.dup_frame,
+                ("icons8-duplicate.png", self.dup_frame,
                  "复制帧：复制本帧（只复制图片，不带设置）")):
             self.tbar.addWidget(_img_btn(icon, tip, fn))
         self.btn_slam = QPushButton("S 摔技")
@@ -1381,8 +1394,10 @@ class OpenBorPanel(QWidget):
         grid.setContentsMargins(0, 0, 0, 0)
         grid.setHorizontalSpacing(22)
         grid.setVerticalSpacing(3)
+        n = len(self._DM_DEFS)
+        rows = (n + 2) // 3              # 3 列排布
         for i, (sub, spec, tip) in enumerate(self._DM_DEFS):
-            grid.addWidget(self._mk_dm_row(sub, spec, tip), i % 11, i // 11)
+            grid.addWidget(self._mk_dm_row(sub, spec, tip), i % rows, i // rows)
         self._dm_stack.addWidget(page_new)              # 0 = 子命令
         self._dm_stack.addWidget(self._build_dm_legacy_page())  # 1 = 传统模式
         # 只按当前页算高度：传统模式控件只有一行，组的高度随之变矮
@@ -1584,10 +1599,16 @@ class OpenBorPanel(QWidget):
             return
         self._play_mode = mode
         self._play_start = self.frame_idx      # 播完自动回到这里
-        self._play_tick()
+        self._play_land_to = None             # 空中落地 → 跳到 landframe 的目标帧
+        self._play_frame_elapsed = 0          # 当前帧已过的 10ms 刻
+        self._play_track = MotionTrack(a, self._sim_gravity)
+        self._play_show()
 
     def stop_play(self, restore=False):
         self._play_mode = None
+        self._play_land_to = None
+        self._play_track = None
+        self._play_frame_elapsed = 0
         self.play_timer.stop()
         # 播放结束：位移 / 生成物一律从画布上撤掉
         self.canvas.set_motion(None)
@@ -1608,7 +1629,8 @@ class OpenBorPanel(QWidget):
                 return _to_int(ln.args()[1])
         return 0
 
-    def _play_tick(self):
+    def _play_show(self):
+        """显示当前帧 + 刷新画布；随后按 10ms 刻推进（连续位移/高度）。"""
         if self._play_mode is None:
             return
         a = self.current_anim()
@@ -1619,10 +1641,9 @@ class OpenBorPanel(QWidget):
         i = min(self.frame_idx, len(frames) - 1)
         self.frame_idx = i
         self._refresh_frame_ui()
-        self._update_sim()          # 位移 / 跳跃 / 生成物跟着播
+        self._update_sim()          # 位移 / 跳跃高度 / 生成物
         self._play_frame_sound(frames[i])
-        d = _to_int(frames[i]["delay"][0]) if frames[i]["delay"] else 10
-        self.play_timer.start(max(10, d * 10))
+        self.play_timer.start(10)   # 固定 10ms 一个“游戏刻”
 
     # ---- 帧音效（sound 命令） ----
     def _sound_path(self, rel):
@@ -1694,6 +1715,7 @@ class OpenBorPanel(QWidget):
                 return
 
     def _play_advance(self):
+        """10ms 刻：连续更新位移/高度；delay 到了才换帧（含落地跳帧）。"""
         if self._play_mode is None:
             return
         a = self.current_anim()
@@ -1701,15 +1723,33 @@ class OpenBorPanel(QWidget):
         if not frames:
             self.stop_play()
             return
-        nxt = self.frame_idx + 1
-        if nxt >= len(frames):
-            if self._play_mode == "loop":
-                nxt = self._loop_start()
-            else:
-                self.stop_play(restore=True)     # 自然播完 → 光标回到起点
-                return
-        self.frame_idx = nxt
-        self._play_tick()
+        self._play_frame_elapsed += 1
+        self._update_sim()                       # 连续推进位移 / 高度
+        i = min(self.frame_idx, len(frames) - 1)
+        d = delay_of(frames[i])
+        # 空中落地：本帧 delay 内就落地 → 提前跳到 landframe（不等剩余 delay）
+        if self._play_land_to is None and self._play_track is not None:
+            lt = self._play_track.land_tick_at(i)
+            if lt is not None and self._play_frame_elapsed >= lt:
+                if self._play_track.jump.get("land") is not None:
+                    self._play_land_to = self._play_track.jump["land"][0]
+        if self._play_land_to is not None:
+            self.frame_idx = self._play_land_to
+            self._play_land_to = None
+            self._play_frame_elapsed = 0
+            self._play_show()
+            return
+        if self._play_frame_elapsed >= d:
+            self._play_frame_elapsed = 0
+            nxt = self.frame_idx + 1
+            if nxt >= len(frames):
+                if self._play_mode == "loop":
+                    nxt = self._loop_start()
+                else:
+                    self.stop_play(restore=True)  # 自然播完 → 光标回到起点
+                    return
+            self.frame_idx = nxt
+            self._play_show()
 
     # ---------------- 攻击预览（暂时停用，代码保留） ----------------
     def open_attack_preview(self):
@@ -2522,9 +2562,20 @@ class OpenBorPanel(QWidget):
             QMessageBox.information(self, "一键优化", "文本已经是规整格式。")
             return
         cur = self.txt_edit.textCursor()
-        self._txt_line = 0          # setPlainText 会把光标带回开头，先同步行号
+        line = cur.blockNumber()
+        col = cur.positionInBlock()
+        self._txt_line = line       # setPlainText 会重置光标，先同步行号避免误触发
         self.txt_edit.setPlainText(new)
-        self.txt_edit.setTextCursor(cur)
+        # 按**行号**恢复光标：setTextCursor 是按字符偏移恢复的，文本变长/变短
+        # 后会错位甚至跳到文档末尾；这里固定回到原来的行，列位置做 clamp。
+        nc = self.txt_edit.textCursor()
+        nc.movePosition(QTextCursor.Start)
+        if line > 0:
+            nc.movePosition(QTextCursor.Down, QTextCursor.MoveAnchor, line)
+        blk = nc.block()
+        nc.movePosition(QTextCursor.Right, QTextCursor.MoveAnchor,
+                        min(col, max(0, blk.length() - 1)))
+        self.txt_edit.setTextCursor(nc)
         if self._cmp_mode:
             self._sync_text_to_doc()    # 对照模式下改动直接落回文档
         # #149：不再设「未保存（已优化）」特殊标签、也不再弹说明窗。
@@ -2769,13 +2820,27 @@ class OpenBorPanel(QWidget):
         self._write_scan_cache()
 
     # ---------------- 导入 / 扫描 ----------------
-    def import_folder(self, folder=None, use_cache=True, ask_check=None):
+    def _on_abort_import(self):
+        """中止载入：只在正在扫描实体时生效；弹窗确认后设中止标记。"""
+        if not getattr(self, "_importing", False):
+            return                     # 没在载入：无效果，也不弹窗
+        r = QMessageBox.question(
+            self, "中止载入",
+            "确定要中止载入实体吗？\n\n"
+            "已载入的实体会保留，后续实体不再继续载入；\n"
+            "本次不会写入扫描缓存。",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if r == QMessageBox.Yes:
+            self._abort_scan = True
+
+    def import_folder(self, folder=None, use_cache=True, ask_check=None,
+                      force_quick=None):
         """导入 data 目录；folder 为空则弹窗选择。路径会记到本地，下次自动载入。
 
         use_cache=False 是「刷新」按钮专用：强制重扫，不吃扫描缓存。
         ask_check：是否弹窗问「要不要做浅检错」；None = 只在用户**主动选目录**
-        时问（启动自动载入不打扰）。选「快速导入」会记下标记，之后点
-        「深度检错」时把这次跳过的浅检错一起补做。
+        时问（启动自动载入不打扰）。force_quick：不为 None 时强制快速/检错
+        模式（跳过缓存判定和弹窗）。
         """
         if getattr(self, "_importing", False) or \
                 getattr(self, "_deep_running", False):
@@ -2797,39 +2862,46 @@ class OpenBorPanel(QWidget):
             QMessageBox.warning(self, "导入失败",
                                 "没有 models.txt，已拒绝导入。")
             return
-        # ---- 浅检错确认：推荐检一下；快速导入留标记 ----
-        if ask_check is None:
-            ask_check = (folder is None)
-        # 不弹窗（启动自动载入 / 手动「刷新」）一律按**正常检错**导入，
-        # 不沿用上次的快速导入标记 —— 免得用户什么都没点就被静默跳过了
-        # 检错。弹窗时才由用户当场选；从缓存恢复的标记由 _scan_from_cache
-        # 负责还原（同一目录保持上次的选择）。
-        quick = False
-        if ask_check:
-            box = QMessageBox(self)
-            box.setWindowTitle("导入设置")
-            box.setIcon(QMessageBox.Question)
-            box.setText("导入时要不要顺带做一次浅检错？")
-            box.setInformativeText(
-                "浅检错会检查实体 Header 字段、动画名 / 编号 / 重复等，"
-                "并把问题直接在实体列表里标红 —— 推荐做一次，只多花一点时间。\n\n"
-                "「快速导入」只解析实体、跳过检错；之后点「深度检错」时，"
-                "会把这次跳过的浅检错一起补做。")
-            b_check = box.addButton("浅检错并导入（推荐）",
-                                    QMessageBox.AcceptRole)
-            b_quick = box.addButton("快速导入", QMessageBox.DestructiveRole)
-            b_cancel = box.addButton("取消", QMessageBox.RejectRole)
-            box.setDefaultButton(b_check)
-            box.exec_()
-            clicked = box.clickedButton()
-            if clicked is None or clicked is b_cancel:
-                return
-            quick = (clicked is b_quick)
+        # ---- 先设目录 / models（缓存判定要用，但先不清空旧列表）----
         self._last_dir = os.path.abspath(d)
         self._save_pref("last_dir", self._last_dir)
         self.data_dir = os.path.abspath(d)
         self.root_dirs = [os.path.dirname(self.data_dir), self.data_dir]
         self.models = ModelsTxt(mp)
+        total = len(self.models.entities)
+        sig = self._scan_signature()
+        cache = self._read_scan_cache(sig) if use_cache else None
+        # ---- 浅检错 / 快速导入 决策 ----
+        # 缓存命中：不再弹窗问，直接按缓存里记录的方式导入（#3）。
+        quick = False
+        if force_quick is not None:
+            quick = bool(force_quick)
+        elif cache is not None:
+            quick = bool(cache.get("quick"))
+        else:
+            if ask_check is None:
+                ask_check = (folder is None)
+            if ask_check:
+                box = QMessageBox(self)
+                box.setWindowTitle("导入设置")
+                box.setIcon(QMessageBox.Question)
+                box.setText("导入时要不要顺带做一次浅检错？")
+                box.setInformativeText(
+                    "浅检错会检查实体 Header 字段、动画名 / 编号 / 重复等，"
+                    "并把问题直接在实体列表里标红 —— 推荐做一次，只多花一点时间。\n\n"
+                    "「快速导入」只解析实体、跳过检错；之后点「深度检错」时，"
+                    "会把这次跳过的浅检错一起补做。")
+                b_check = box.addButton("浅检错并导入（推荐）",
+                                        QMessageBox.AcceptRole)
+                b_quick = box.addButton("快速导入", QMessageBox.DestructiveRole)
+                b_cancel = box.addButton("取消", QMessageBox.RejectRole)
+                box.setDefaultButton(b_check)
+                box.exec_()
+                clicked = box.clickedButton()
+                if clicked is None or clicked is b_cancel:
+                    return
+                quick = (clicked is b_quick)
+        # ---- 现在清空旧状态，开始扫描 ----
         # #157：顺序表必须先于数据清空，列表清空全程屏蔽信号，避免
         # clear() 触发的 currentRowChanged 在 entities 已空、_ent_order
         # 还是旧下标时滚进 _revert_entity_row 造成 IndexError。
@@ -2847,6 +2919,7 @@ class OpenBorPanel(QWidget):
         self._name_mismatch = {}  # #166：换目录，name 不一致标记一并作废
         self._deep_done = False
         self._quick_import = quick   # 快速导入：浅检错留到深度检错时补做
+        self._abort_scan = False
         self.doc = None
         self._ent_name = None
         self._loaded_path = None    # #150：换目录后没有「当前条目」可回滚
@@ -2854,33 +2927,31 @@ class OpenBorPanel(QWidget):
         self._refresh_all()
         self._importing = True
         self.progress.setVisible(True)
-        total = len(self.models.entities)
         self.progress.setRange(0, max(1, total))
-        sig = self._scan_signature()
-        cache = self._read_scan_cache(sig) if use_cache else None
-        if cache is not None and not quick and cache.get("quick"):
-            cache = None              # 上次快速导入、这次要检错 → 重新扫
         try:
             if cache is not None:
                 self._scan_source = "缓存"
                 self._scan_from_cache(cache, total)
             else:
                 self._scan_entities(total, quick)
-                self._write_scan_cache()
+                if not self._abort_scan:
+                    self._write_scan_cache()
         finally:
             self._importing = False
             self.progress.setVisible(False)
-        # #171：不管走「重扫」还是「扫描缓存恢复」，最后都以当前
-        # models.txt 的注册信息为准对齐一遍，剔除失效 / 多余条目。
-        # 实跑发现过：models.txt 里已经没了（或 txt 文件失效）的实体
-        # 仍在列表留一个条目、点开毫无反应 —— 正确做法是连条目都不留。
-        self._align_list_with_models()
+        if self._abort_scan:
+            self.lbl_scan.setText(
+                f"已中止：只载入了 {len(self.entities)}/{total} 个实体（未写缓存）")
+        else:
+            # #171：正常完成才对齐（剔除失效 / 多余条目）；中止时保留
+            # 当前部分列表，不再把没扫到的实体补回来。
+            self._align_list_with_models()
+            if quick:
+                self.lbl_scan.setText(
+                    f"共 {len(self.entities)} 个实体（快速导入：未做浅检错，"
+                    "点「深度检错」会一起补做）")
         self._rebuild_type_combo()
         self._rebuild_ent_list()      # 无条件重建 UI（带排序 / 过滤）
-        if quick:
-            self.lbl_scan.setText(
-                f"共 {len(self.entities)} 个实体（快速导入：未做浅检错，"
-                "点「深度检错」会一起补做）")
 
     def _align_list_with_models(self):
         """#171：让实体列表严格与当前 models.txt 的注册信息一致。
@@ -2952,9 +3023,12 @@ class OpenBorPanel(QWidget):
     def _scan_entities(self, total, quick=False):
         """逐个解析实体；每扫完一个就加进列表，已扫描的实体立即可点击。
 
-        quick=True：只解析（type / load / 动画标记照常收集），**跳过浅检错**。
+        quick=True：只读 Header（type / load / 动画标记照常收集），**跳过
+        浅检错**，也**不完整解析动画帧**（快速导入要快、且不产生检错结果）。
         """
         for i, (kind, name, rel) in enumerate(self.models.entities):
+            if getattr(self, "_abort_scan", False):
+                break                # 中止载入：后续实体不再继续
             path = None
             for root in self.root_dirs:
                 p = os.path.join(root, rel.replace("/", os.sep))
@@ -2966,17 +3040,30 @@ class OpenBorPanel(QWidget):
                 issues = [(ERR, f"实体文件不存在: {rel}", None)]
             else:
                 try:
-                    doc = EntityDoc(path)
-                    issues = ([] if quick else
-                              validate_entity(doc, self.models,
-                                              self.root_dirs))
-                    self._note_subs(doc)
-                    self._scan_meta[_norm_path(path)] = {
-                        "loads": self._doc_loads(doc),
-                        "marks": self._doc_anim_marks(doc),
-                    }
-                    t = doc.header_get("type")
-                    typ = (t[0].lower() if t and t[0] else "")
+                    if quick:
+                        typ, nm, loads = self._quick_scan_entity(path)
+                        issues = []
+                        loader = nm or os.path.splitext(os.path.basename(path))[0]
+                        for sub in loads:
+                            key = str(sub).lower()
+                            self._sub_names.add(key)
+                            vals = self._sub_loaders.setdefault(key, [])
+                            if loader not in vals:
+                                vals.append(loader)
+                        self._scan_meta[_norm_path(path)] = {
+                            "loads": loads, "marks": [],
+                        }
+                    else:
+                        doc = EntityDoc(path)
+                        issues = validate_entity(doc, self.models,
+                                                 self.root_dirs)
+                        self._note_subs(doc)
+                        self._scan_meta[_norm_path(path)] = {
+                            "loads": self._doc_loads(doc),
+                            "marks": self._doc_anim_marks(doc),
+                        }
+                        t = doc.header_get("type")
+                        typ = (t[0].lower() if t and t[0] else "")
                 except Exception as ex:
                     issues = [(ERR, f"解析失败: {ex}", None)]
             self.entities.append((name, path, issues))
@@ -2987,6 +3074,33 @@ class OpenBorPanel(QWidget):
             self.lbl_scan.setText(
                 f"扫描中 {i + 1}/{total} …（已扫描的实体可直接点击）")
             QApplication.processEvents()
+
+    def _quick_scan_entity(self, path):
+        """快速导入专用：只读 Header（到第一个 anim），返回 (type, name, loads)。
+
+        不完整解析动画帧 —— 这是「快速导入」比「浅检错」快的根本原因。
+        """
+        typ = name = ""
+        loads = []
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as fp:
+                for raw in fp:
+                    code, _ = split_comment(raw)
+                    t = code.split()
+                    if not t:
+                        continue
+                    c = t[0].lower()
+                    if c == "anim":
+                        break                 # Header 区结束
+                    if c == "type" and not typ:
+                        typ = (t[1] if len(t) > 1 else "").lower()
+                    elif c == "name" and not name:
+                        name = " ".join(t[1:])
+                    elif c == "load" and len(t) > 1 and t[1] not in loads:
+                        loads.append(t[1])
+        except Exception:
+            pass
+        return typ, name, loads
 
     # ---------------- 实体列表 ----------------
     def _note_subs(self, doc):
@@ -3404,6 +3518,30 @@ class OpenBorPanel(QWidget):
             f"共 {total} 个实体{src}" if not f
             else f"{f}：{shown} 个（共 {total} 个实体{src}）")
 
+    def load_entity_by_name(self, name):
+        """按实体名定位并载入（供关卡编辑页跳转用）。
+
+        实体被类别筛选隐藏时先清掉筛选，保证能选中。返回 True=找到并载入。
+        """
+        key = (name or "").lower()
+        for i, (n, _path, _issues) in enumerate(self.entities):
+            if (n or "").lower() != key:
+                continue
+            if getattr(self, "_type_filter", ""):
+                self._type_filter = ""
+                self.cmb_type.blockSignals(True)
+                self.cmb_type.setCurrentText("全部")
+                self.cmb_type.blockSignals(False)
+                self._rebuild_ent_list()
+            for r, ei in enumerate(self._ent_order):
+                if ei == i:
+                    if self.ent_list.currentRow() != r:
+                        self.ent_list.setCurrentRow(r)
+                    self.ent_list.setFocus()
+                    return True
+            return False
+        return False
+
     # ---------------- 添加 / 新建实体（写 models.txt） ----------------
     def _status_tip(self, msg):
         w = self.window()
@@ -3680,7 +3818,7 @@ class OpenBorPanel(QWidget):
         self._rebuild_ent_list()
 
     def reload_folder(self):
-        """重新载入当前 data 目录：重扫 models.txt + 重新检错。"""
+        """重新载入当前 data 目录：弹窗选快速导入 / 浅检错 / 深检错。"""
         d = self.data_dir
         if not d:
             QMessageBox.information(self, "刷新", "还没导入 data 目录。")
@@ -3701,10 +3839,34 @@ class OpenBorPanel(QWidget):
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
             if r != QMessageBox.Yes:
                 return
+        box = QMessageBox(self)
+        box.setWindowTitle("刷新方式")
+        box.setIcon(QMessageBox.Question)
+        box.setText("请选择刷新方式：")
+        box.setInformativeText(
+            "① 仅重载：不做任何检错、检错结果也不更新，只重扫一遍 models.txt。\n"
+            "② 浅检错：重新解析实体并检查 Header/动画等。\n"
+            "③ 深检错：浅检错 + 深度检错一起做（需要花更长时间）。")
+        b_quick = box.addButton("仅重载", QMessageBox.ActionRole)
+        b_shallow = box.addButton("浅检错（推荐）", QMessageBox.AcceptRole)
+        b_deep = box.addButton("深检错", QMessageBox.ActionRole)
+        b_cancel = box.addButton("取消", QMessageBox.RejectRole)
+        box.setDefaultButton(b_shallow)
+        box.exec_()
+        clicked = box.clickedButton()
+        if clicked is b_cancel or clicked is None:
+            return
         keep = self.doc.path if self.doc else None
-        self.import_folder(d, use_cache=False)   # 手动刷新 = 强制重扫
-        self._rebuild_type_combo()
-        self._apply_type_filter()
+        if clicked is b_quick:
+            self._quick_reload(d)
+        elif clicked is b_deep:
+            self.import_folder(d, use_cache=False, force_quick=False)
+            self.deep_check()
+        else:
+            self.import_folder(d, use_cache=False, force_quick=False)
+        if clicked is not b_quick:
+            self._rebuild_type_combo()
+            self._apply_type_filter()
         if keep is not None:
             for r in range(self.ent_list.count()):
                 it = self.ent_list.item(r)
@@ -3712,6 +3874,20 @@ class OpenBorPanel(QWidget):
                 if i is not None and self.entities[i][1] == keep:
                     self.ent_list.setCurrentRow(r)
                     break
+
+    def _quick_reload(self, d):
+        """「快速导入」刷新：只重扫 models.txt，复用旧实体列表的 type /
+        检错结果，不重新读实体文件、不重新检错（因此很快）。"""
+        self.data_dir = os.path.abspath(d)
+        self.root_dirs = [os.path.dirname(self.data_dir), self.data_dir]
+        self.models = ModelsTxt(os.path.join(d, "models.txt"))
+        self._quick_import = True
+        self._align_list_with_models()
+        self._rebuild_type_combo()
+        self._apply_type_filter()
+        self.lbl_scan.setText(
+            f"共 {len(self.entities)} 个实体（快速导入：仅重扫 models.txt，"
+            "未重新检错）")
 
     def _toggle_sort(self):
         self._sort_alpha = not self._sort_alpha
@@ -3747,11 +3923,17 @@ class OpenBorPanel(QWidget):
         try:
             self.progress.setVisible(True)
             self.progress.setRange(0, n)
+            self.progress.setTextVisible(True)
+            self.progress.setFormat("%v/%m (%p%)")
+            self.progress.setFixedHeight(16)
             nerr = nwarn = 0
             for k in range(n):
                 name, path, _ = self.entities[k]
                 if path is None:
                     self.progress.setValue(k + 1)
+                    self.lbl_scan.setText(
+                        f"深度检错中 {k + 1}/{n}（{100 * (k + 1) // n}%）")
+                    QApplication.processEvents()
                     continue
                 try:
                     doc = EntityDoc(path)
@@ -3770,7 +3952,11 @@ class OpenBorPanel(QWidget):
                 nerr += sum(1 for s, _, _ in issues if s == ERR)
                 nwarn += sum(1 for s, _, _ in issues if s == WARN)
                 self.progress.setValue(k + 1)
+                self.lbl_scan.setText(
+                    f"深度检错中 {k + 1}/{n}（{100 * (k + 1) // n}%）")
                 QApplication.processEvents()
+            self.progress.setTextVisible(False)
+            self.progress.setFixedHeight(8)
             self.progress.setVisible(False)
             self._deep_done = True
             self._rebuild_ent_list()
@@ -4327,8 +4513,14 @@ class OpenBorPanel(QWidget):
         frames = a.frames()
         i = max(0, min(self.frame_idx, len(frames) - 1))
         playing = self._play_mode is not None
-        tk = MotionTrack(a, self._sim_gravity)
-        dx, dz, dy = tk.at(i)[:3]
+        if playing and getattr(self, "_play_track", None) is not None:
+            # 播放中：用逐刻轨迹，位移 / 高度连续推进（不是一帧一帧跳）
+            tk = self._play_track
+            gtk = tk.frame_tick_start(i) + getattr(self, "_play_frame_elapsed", 0)
+            dx, dz, dy = tk.at_tick(gtk)[:3]
+        else:
+            tk = MotionTrack(a, self._sim_gravity)
+            dx, dz, dy = tk.at(i)[:3]
         # 播放**和**拖时间轴都显示位移：拖帧时也要能看到当前帧因为前面
         # 的 move / movea / movez / jumpframe 偏移到了哪里（含那条粗箭头）。
         self.canvas.set_motion((dx, dz, dy))
@@ -4424,12 +4616,23 @@ class OpenBorPanel(QWidget):
             bb_inherit = has and fr["bbox"] is not None and not fr["own"]["bbox"]
             self._set_spins(self.sp_bbox, bb, bb_inherit)
             _, ln = a.find_cmd("loop") if a else (None, None)
-            looping = ln is not None and ln.args() and ln.args()[0] == "1"
+            # ln.args() 返回列表：这里必须强制得到 bool，否则 loop 行没有参数时
+            # looping 会是一个空列表 []，setChecked([]) 直接抛 TypeError。
+            looping = ln is not None and len(ln.args()) > 0 \
+                and ln.args()[0] == "1"
             self.btn_loop.setChecked(looping)
             self.btn_loop.setText("loop ✔" if looping else "loop ❌")
-            largs = (ln.args() + ["0", "0"])[1:3] if ln else ["0", "0"]
-            self.sp_loop_s.setValue(_to_int(largs[0]))
-            self.sp_loop_e.setValue(_to_int(largs[1]))
+            # loop 的参数是 `loop 1 {start} {end}`，但常有人只写 `loop` 或
+            # `loop 1`：按索引取值前先补默认，别再用切片（空参数时切片
+            # 只得到一个元素，largs[1] 直接 IndexError）。
+            if ln:
+                la = ln.args()
+                loop_s = la[1] if len(la) > 1 else "0"
+                loop_e = la[2] if len(la) > 2 else "0"
+            else:
+                loop_s = loop_e = "0"
+            self.sp_loop_s.setValue(_to_int(loop_s))
+            self.sp_loop_e.setValue(_to_int(loop_e))
             self.sp_loop_s.setEnabled(looping)
             self.sp_loop_e.setEnabled(looping)
             for f in self.anim_fields:
@@ -4899,14 +5102,17 @@ class OpenBorPanel(QWidget):
         """新写法 → 控件：按子命令逐行回填，超范围值夹取并记警告。"""
         for sub in self._dm_rows:
             vals = dm_map.get(sub)
+            from_clip = False
             if vals is None and sub in ("clipx", "clipy", "clipw", "cliph"):
                 # clip 和 clipx/y/w/h 是同一件事的两种写法：
-                # 文件里只有 clip 时也把分量框填上（写回时仍各归各）
+                # 文件里只有 clip 时也把分量框填上（写回时仍各归各），
+                # 但不勾选这四个分量（它们不是独立启用的子命令）。
                 c = dm_map.get("clip")
                 if c and len(c) == 4:
                     vals = [c[{"clipx": 0, "clipy": 1,
                                "clipw": 2, "cliph": 3}[sub]]]
-            self._dm_set_row(sub, vals, warns)
+                    from_clip = True
+            self._dm_set_row(sub, vals, warns, check=not from_clip)
 
     def _dm_fill_legacy(self, dm, warns):
         """老写法（10 个整数）→ 老写法控件页；scale / shiftx 按 256=100% 换算。
@@ -4966,18 +5172,19 @@ class OpenBorPanel(QWidget):
             m["fliprotate"] = ["1"]
         return m
 
-    def _dm_set_row(self, sub, vals, warns, div=1.0):
+    def _dm_set_row(self, sub, vals, warns, div=1.0, check=True):
         """把控件设成文件里的值（div=256 时整数换算成倍数显示）。
 
         vals=None → 取消启用并显示默认值；超出控件合法范围的值被
         夹取并记进 warns（保存时这行会被改写成夹取后的值）。
+        check=False → 只回填数值、不勾选启用框（用于 clip 整体写法回填分量）。
         """
         ck, ctrls = self._dm_rows[sub]
         kind = self._DM_SPEC[sub][0]
         if kind == "chk":
             ck.setChecked(bool(vals) and _to_int(vals[0]) == 1)
             return
-        ck.setChecked(vals is not None)
+        ck.setChecked(vals is not None and check)
         if vals is None:
             if kind == "combo":
                 ctrls[0].setCurrentIndex(0)
