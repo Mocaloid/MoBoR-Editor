@@ -484,18 +484,6 @@ _PLAYER_ONLY_ANIMS = {
 }
 _ENEMY_ONLY_ANIMS = {"upper"}
 
-# header 字段最小必填参数个数（缺省视为 1；只警告“少于最小值”，
-# 多出来的可选参数缺失不算问题）
-_HEADER_MIN = {
-    "jumpmove": 1, "walkoffmove": 2, "throw": 2,
-    "hitenemy": 2, "stealth": 2, "attackthrottle": 2, "boomerangvalues": 2,
-    "remap": 2, "hmap": 2, "komap": 2, "makeinv": 1, "risetime": 1,
-    "riseinv": 1, "weaploss": 2, "score": 1, "secret": 2, "defense": 2,
-    "running": 1, "mpset": 1, "edelay": 1, "dust": 1, "parrow": 1,
-    "parrow3": 1, "parrow4": 1,
-    "smartbomb": 1, "atchain": 1, "icon": 1, "noquake": 1, "nomove": 1, 
-}
-
 # header 字段 -> 参数个数（用于基本校验；None 表示不校验个数）
 _HEADER_ARITY = {
     "name": 1, "type": 1, "health": 1, "mp": 1, "speed": 1, "speedf": 1,
@@ -1309,10 +1297,6 @@ def validate_entity(doc, models, root_dirs, deep=False):
             err(f"字段 “{cmd}” 是动画/帧级命令，却写在任何 anim 之外",
                ("header", cl))
             continue
-        mn = _HEADER_MIN.get(cl)
-        if cl in _HEADER_MIN and len(args) < mn:
-            warn(f"header 字段 {cmd} 至少需要 {mn} 个参数，"
-                 f"当前只有 {len(args)} 个", ("header", cmd.lower()))
         if cl not in VALID_HEADER:
             sug = suggest_header_field(cl)
             err(f"未定义字段 “{cmd}”"
@@ -3702,6 +3686,7 @@ class MotionTrack:
         air = False
         just_landed = False
         steps = []
+        self.land_ticks = []
         for i in range(n):
             # —— 本帧显示之前的事件 ——
             if jf is not None and i == jf[0]:
@@ -3728,6 +3713,7 @@ class MotionTrack:
                     vx = jf[2]
                 if jf[3]:
                     vz = jf[3]
+            land_tick = None
             if air:
                 x += vx * d
                 z += vz * d
@@ -3739,11 +3725,13 @@ class MotionTrack:
                         vy = 0.0
                         air = False
                         just_landed = True
+                        land_tick = _k          # 本帧第 _k 个刻落地
                         break
             else:
                 # 地面：move 只在换帧时刻一次性生效
                 x += vx
                 z += vz
+            self.land_ticks.append(land_tick)
         self.steps = steps
 
     def __len__(self):
@@ -3754,6 +3742,12 @@ class MotionTrack:
         if not self.steps:
             return (0.0, 0.0, 0.0, False, False)
         return self.steps[max(0, min(len(self.steps) - 1, i))]
+
+    def land_tick_at(self, i):
+        """第 i 帧持续期间，第几个 10ms 刻落地；不落地返回 None。"""
+        if not self.land_ticks:
+            return None
+        return self.land_ticks[max(0, min(len(self.land_ticks) - 1, i))]
 
     @property
     def total(self):
