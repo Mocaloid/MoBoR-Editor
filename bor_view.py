@@ -1945,9 +1945,17 @@ class BorHighlighter(QSyntaxHighlighter):
         self.sc_fmt = QTextCharFormat()
         self.sc_fmt.setForeground(QColor(139, 70, 199))
         self._night = False
+        self._bulk = False         # 批量换文本时跳过逐块高亮
+        self._rh_block = None      # 分块 rehighlight 的当前块
+        self._rh_timer = None
 
     def set_night(self, on):
-        """夜间模式配色。"""
+        """夜间模式配色。
+
+        只更新格式颜色，然后**分块**重新高亮：长实体文件的 rehighlight()
+        是 O(全文字数)，一次做完会卡住几十上百毫秒；分块后每次只处理
+        一小段，界面保持流畅，可见区域在头几块内就换好色。
+        """
         self._night = on
         idx = 1 if on else 0
         for kind, pair in KW_COLORS.items():
@@ -1956,7 +1964,56 @@ class BorHighlighter(QSyntaxHighlighter):
             QColor(122, 130, 144) if on else QColor(138, 143, 152))
         self.sc_fmt.setForeground(
             QColor(199, 146, 234) if on else QColor(139, 70, 199))
-        self.rehighlight()
+        # 短文档直接整段重高亮，免得分块计时器的开销
+        if self.document() is not None \
+                and self.document().blockCount() <= 1000:
+            self.rehighlight()
+            return
+        self._start_chunk_rehighlight()
+
+    def _start_chunk_rehighlight(self):
+        doc = self.document()
+        if doc is None:
+            return
+        self._rh_block = doc.firstBlock()
+        if self._rh_timer is None:
+            self._rh_timer = QTimer(self)
+            self._rh_timer.setInterval(0)
+            self._rh_timer.timeout.connect(self._rehighlight_chunk)
+        self._rh_timer.start()
+
+    def _rehighlight_chunk(self):
+        """每次处理一小批块，避免一次 rehighlight() 把 UI 卡死。"""
+        budget = 300
+        while budget > 0 and self._rh_block is not None \
+                and self._rh_block.isValid():
+            self.rehighlightBlock(self._rh_block)
+            self._rh_block = self._rh_block.next()
+            budget -= 1
+        if self._rh_block is None or not self._rh_block.isValid():
+            if self._rh_timer is not None:
+                self._rh_timer.stop()
+            self._rh_block = None
+
+    def set_text_bulk(self, text):
+        """整段替换文本，但跳过一次同步 rehighlight，改成分块重高亮。
+
+        setPlainText 会触发全文 contentsChange，让 QSyntaxHighlighter 同步
+        逐块重跑一遍 highlightBlock —— 长实体文件会卡上百毫秒。这里在替换
+        期间置 _bulk 跳过，换完再分块补高亮，界面不卡。
+        """
+        doc = self.document()
+        if doc is None:
+            return
+        self._bulk = True
+        try:
+            doc.setPlainText(text)
+        finally:
+            self._bulk = False
+        if doc.blockCount() <= 1000:
+            self.rehighlight()
+        else:
+            self._start_chunk_rehighlight()
 
     def _classify(self, word):
         w = word.lower()
@@ -2001,6 +2058,8 @@ class BorHighlighter(QSyntaxHighlighter):
         return 1 if in_script else 0
 
     def highlightBlock(self, text):
+        if self._bulk:
+            return
         state = self.previousBlockState()
         if state < 0:
             state = 0
