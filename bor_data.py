@@ -3687,6 +3687,8 @@ class MotionTrack:
         just_landed = False
         steps = []
         self.land_ticks = []
+        self.ticks = []              # 每个 10ms 刻的 (dx, dz, dy, airborne)
+        self.frame_start = []        # 每帧开始的全局刻索引
         for i in range(n):
             # —— 本帧显示之前的事件 ——
             if jf is not None and i == jf[0]:
@@ -3701,6 +3703,7 @@ class MotionTrack:
                 vy = 0.0
                 air = False
             # 记录本帧的显示状态：第 0 帧永远在起点
+            self.frame_start.append(len(self.ticks))
             steps.append((x, z, y, air, just_landed))
             just_landed = False
             # —— 本帧持续期间（d 个 10ms 刻）——
@@ -3714,10 +3717,12 @@ class MotionTrack:
                 if jf[3]:
                     vz = jf[3]
             land_tick = None
-            if air:
-                x += vx * d
-                z += vz * d
-                for _k in range(d):
+            start_air = air
+            for _k in range(d):
+                self.ticks.append((x, z, y, air))
+                if air:
+                    x += vx
+                    z += vz
                     y += vy
                     vy -= g
                     if y <= 0.0:
@@ -3726,8 +3731,7 @@ class MotionTrack:
                         air = False
                         just_landed = True
                         land_tick = _k          # 本帧第 _k 个刻落地
-                        break
-            else:
+            if not start_air:
                 # 地面：move 只在换帧时刻一次性生效
                 x += vx
                 z += vz
@@ -3748,6 +3752,18 @@ class MotionTrack:
         if not self.land_ticks:
             return None
         return self.land_ticks[max(0, min(len(self.land_ticks) - 1, i))]
+
+    def frame_tick_start(self, i):
+        """第 i 帧开始时的全局刻索引。"""
+        if not self.frame_start:
+            return 0
+        return self.frame_start[max(0, min(len(self.frame_start) - 1, i))]
+
+    def at_tick(self, t):
+        """第 t 个全局 10ms 刻的 (dx, dz, dy, airborne)；越界返回 0 位移。"""
+        if not self.ticks:
+            return (0.0, 0.0, 0.0, False)
+        return self.ticks[max(0, min(len(self.ticks) - 1, t))]
 
     @property
     def total(self):
