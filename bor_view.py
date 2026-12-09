@@ -715,7 +715,7 @@ class BorTimeline(QWidget):
     空格播放、jumpframe/dropframe/landframe 彩色标记、sound 小喇叭、
     生成 entity 的帧标记 ✦。（攻击预览按钮已从 GUI 移除，实现代码保留）"""
 
-    RULER = 26
+    RULER = 20
 
     def __init__(self, panel, with_attack_button=True):
         super().__init__()
@@ -728,7 +728,7 @@ class BorTimeline(QWidget):
         self._press_x = 0
         self._press_i = None
         self._thumbs = {}
-        self.setFixedHeight(112)
+        self.setFixedHeight(96)
         self.setMinimumWidth(220)
         self.setFocusPolicy(Qt.StrongFocus)
         # ---- 右下角：攻击预览按钮已从 GUI 移除（#139）----
@@ -2523,10 +2523,26 @@ class Actor:
                 ox = w - ox
         return (ox, oy)
 
+    def tick_elapsed(self):
+        """当前帧已经过了多少个 10ms 刻（配合逐刻轨迹做连续位移/跳跃）。"""
+        if not self.frames or self.frame >= len(self.frames):
+            return 0
+        d = bs.delay_of(self.frames[self.frame])
+        return max(0, d - self.wait)
+
     def motion(self):
-        """(dx, dz, dy)：相对动画起点的水平 / 深度位移与离地高度。"""
+        """(dx, dz, dy)：相对动画起点的水平 / 深度位移与离地高度。
+
+        有逐刻轨迹时按当前帧内已过的刻取连续位置（跳跃高度平滑升降），
+        否则退回按帧取（兼容手工构造、没有轨迹的旧对象）。
+        """
         if self.track is None:
             return (0.0, 0.0, 0.0)
+        ticks = getattr(self.track, "ticks", None)
+        if ticks:
+            start = self.track.frame_tick_start(self.frame)
+            e = self.tick_elapsed()
+            return self.track.at_tick(start + e)[:3]
         return self.track.at(self.frame)[:3]
 
     def pos(self):
