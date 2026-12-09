@@ -487,7 +487,7 @@ _ENEMY_ONLY_ANIMS = {"upper"}
 # header 字段最小必填参数个数（缺省视为 1；只警告“少于最小值”，
 # 多出来的可选参数缺失不算问题）
 _HEADER_MIN = {
-    "nomove": 2, "jumpmove": 1, "walkoffmove": 2, "throw": 2, "noquake": 2,
+    "jumpmove": 1, "walkoffmove": 2, "throw": 2,
     "hitenemy": 2, "stealth": 2, "attackthrottle": 2, "boomerangvalues": 2,
     "remap": 2, "hmap": 2, "komap": 2, "makeinv": 1, "risetime": 1,
     "riseinv": 1, "weaploss": 2, "score": 1, "secret": 2, "defense": 2,
@@ -556,7 +556,6 @@ VALID_HEADER |= _EXTRA_HEADER_OK
 
 def is_script_start(cmd, args):
     """这一行是不是“脚本块的开头”。
-
     两种写法都合法（真实 mod 里都在用）：
         @script              —— 单独一行，最常见
         script   @script     —— script 字段的值就是一个脚本块，
@@ -663,17 +662,25 @@ def split_comment(line):
 
 class Line:
     """一行实体文本。raw 始终为最新文本。"""
-    __slots__ = ("raw", "src_line")
+    __slots__ = ("raw", "src_line", "_c_raw", "_c_toks")
 
     def __init__(self, raw, src_line=0):
         self.raw = raw
         # #165：原始文件里的行下标，用来把「全局脚本块」映射回本行。
         # 手工构造的 Line 默认 0，不影响任何既有调用。
         self.src_line = src_line
+        # tokens 缓存：raw 是字符串（不可变），直接改 raw 会 rebind 成新对象，
+        # 用身份判断失效即可。首次置 None 强制算一次。
+        self._c_raw = None
+        self._c_toks = None
 
     def tokens(self):
-        code, _ = split_comment(self.raw)
-        return code.split()
+        raw = self.raw
+        if raw is not self._c_raw:
+            self._c_raw = raw
+            code, _ = split_comment(raw)
+            self._c_toks = code.split()
+        return self._c_toks
 
     def cmd(self):
         t = self.tokens()
@@ -710,6 +717,9 @@ class Anim:
         # #165：由 EntityDoc 按全局 script/end_script 配对填好，
         # 长度与 lines 一致；None 表示手工构造的 Anim，退回旧的行首判定。
         self.script_flags = None
+        # frames() 缓存（内容指纹失效：行数 + 行原文 + script_flags 身份）
+        self._frames_fp = None
+        self._frames_cache = None
 
     # ---- 命令查找 ----
     def find_cmd(self, cmd):
@@ -722,6 +732,17 @@ class Anim:
         return None, None
 
     def frames(self):
+        """返回帧信息列表（带缓存；内容不变时直接复用上次解析结果）。"""
+        fp = (len(self.lines), id(self.script_flags),
+              tuple(ln.raw for ln in self.lines))
+        if self._frames_fp == fp:
+            return self._frames_cache
+        out = self._frames_impl()
+        self._frames_fp = fp
+        self._frames_cache = out
+        return out
+
+    def _frames_impl(self):
         """返回帧信息列表: [{line_idx, path, delay, offset, bbox, attack,
         drawmethod, nodm, own, extras, extras_all, extras_own}]
         - own: {delay/offset/bbox/attack/drawmethod: bool}，该属性是否在本帧
@@ -797,7 +818,8 @@ class Anim:
             elif c == "bbox":
                 bbox = a
                 own["bbox"] = True
-            elif c.startswith("attack") or c in _ATTACK_CMDS:
+            elif c == "attack" or (c.startswith("attack") and c[6:].isdigit()) \
+                    or c in _ATTACK_CMDS:
                 attack = (c, a)
                 own["attack"] = True
             elif c == "drawmethod":
@@ -1398,8 +1420,7 @@ def validate_entity(doc, models, root_dirs, deep=False):
                         if fi >= n:
                             if cmd == "landframe" and fi > n:
                                 err(f"动画 “{label}” 的 {cmd} 指向帧 {fi}，"
-                                    f"但该动画只有 {n} 帧"
-                                    "（落地后实体会消失！）", key)
+                                    f"但该动画只有 {n} 帧", key)
                             else:
                                 warn(f"动画 “{label}” 的 {cmd} 指向帧 {fi}，"
                                      f"超出该动画的 {n} 帧范围", key)
@@ -1683,10 +1704,10 @@ def deep_validate(doc, root_dirs, models=None):
         v = args[0]
         if cl in IMAGE_HEADER_FIELDS:
             if not _file_exists(root_dirs, v, FRAME_EXTS):
-                err(f"Header 字段 {cl} 引用的图片不存在: {v}", ("header", cl))
+                err(f"{cl} 引用的图片不存在: {v}", ("header", cl))
         elif cl in SOUND_HEADER_FIELDS:
             if not _file_exists(root_dirs, v, AUDIO_EXTS):
-                warn(f"Header 字段 {cl} 引用的音频不存在: {v}", ("header", cl))
+                warn(f"{cl} 引用的音频不存在: {v}", ("header", cl))
 
     # ---- 1) / 2) 动画里的图片 / 音频引用 ----
     for a in doc.anims:
@@ -1758,8 +1779,7 @@ def deep_validate(doc, root_dirs, models=None):
                 continue
             reported.add((fpath, fn))
             err(f"脚本 {ev}（{rel}）→ {os.path.basename(fpath)} 第 {lineno} 行"
-                f"调用了未定义函数 “{fn}”（实体声明的脚本及其 #include 里"
-                f"都没有定义，也不是引擎内置函数）", ("header", ev))
+                f"调用的函数 “{fn}”未定义", ("header", ev))
 
     # ---- 3c) @cmd 函数的机械来源核对（#162）----
     # 1) 去重收集 → 1.1 手册预设函数 → 1.2 实体引用脚本及 include 链
@@ -1825,20 +1845,30 @@ VIDEO_MODES = {
     5: (800, 600, 401, 582, 401),
     6: (960, 540, 362, 524, 362),
 }
+
+# 每个视频模式的 HUD/计时器文本偏移（OpenBOR 源码 videomodes.hShift/vShift）。
+# 只有「计时器 / timeicon / bgicon / olicon」用 hShift；玩家/敌方的血条、头像、
+# 名字、分数用 shiftpos[i]（该版本恒为 0，即不偏移）。
+VIDEO_SHIFTS = {
+    0: (0, 0),
+    1: (80, 20),
+    2: (160, 35),
+    3: (200, 35),
+    4: (240, 35),
+    5: (240, 44),
+    6: (320, 40),
+}
 _video_cache = {}
+_video_shift_cache = {}
 
 
-def read_video_txt(root_dirs):
-    """读 data/video.txt 的 `video N` → (w, h, zmin, zmax, BGheight)。
-
-    找不到文件 / 没写 video 行 / N 超范围 → 模式 0（320×240），
-    和引擎的处理一致。结果按 root_dirs 缓存。
-    """
+def _read_video_mode(root_dirs):
+    """读 video.txt 的 `video N` → 模式号（找不到就 0），按 root_dirs 缓存。"""
     key = tuple(root_dirs or [])
-    v = _video_cache.get(key)
-    if v is not None:
-        return v
-    mode = None
+    mode = _video_mode_cache.get(key)
+    if mode is not None:
+        return mode
+    found = None
     for rd in key:
         if not rd:
             continue
@@ -1852,27 +1882,70 @@ def read_video_txt(root_dirs):
                     for ln in fp:
                         t = ln.split()
                         if len(t) >= 2 and t[0].lower() == "video":
-                            mode = _i(t[1], 0)
+                            found = _i(t[1], 0)
                             break
             except Exception:
                 pass
-            if mode is not None:
+            if found is not None:
                 break
-        if mode is not None:
+        if found is not None:
             break
-    v = VIDEO_MODES.get(mode if mode is not None else 0, VIDEO_MODES[0])
+    mode = found if found is not None else 0
+    _video_mode_cache[key] = mode
+    return mode
+
+
+_video_mode_cache = {}
+
+
+def read_video_txt(root_dirs):
+    """读 data/video.txt 的 `video N` → (w, h, zmin, zmax, BGheight)。
+
+    找不到文件 / 没写 video 行 / N 超范围 → 模式 0（320×240），
+    和引擎的处理一致。结果按 root_dirs 缓存。
+    """
+    key = tuple(root_dirs or [])
+    v = _video_cache.get(key)
+    if v is not None:
+        return v
+    v = VIDEO_MODES.get(_read_video_mode(root_dirs), VIDEO_MODES[0])
     _video_cache[key] = v
     return v
 
 
+def read_video_shift(root_dirs):
+    """video.txt → (hShift, vShift)：计时器 / 图标类 HUD 的文本偏移。"""
+    key = tuple(root_dirs or [])
+    v = _video_shift_cache.get(key)
+    if v is not None:
+        return v
+    v = VIDEO_SHIFTS.get(_read_video_mode(root_dirs), VIDEO_SHIFTS[0])
+    _video_shift_cache[key] = v
+    return v
+
+
+_resolve_cache = {}
+
+
 def resolve_path(root_dirs, rel):
-    """按 data 根目录解析相对路径（找不到就原样返回 None）。"""
+    """按 data 根目录解析相对路径（找不到就原样返回 None）。
+
+    命中的路径进缓存（LRU 上限，超了整体清空）；未命中的不缓存，
+    避免文件后建时拿到陈旧结果。root_dirs 用 tuple 作 key。
+    """
     if not rel:
         return None
     rel = rel.replace("\\", "/")
+    key = (tuple(root_dirs or []), rel)
+    v = _resolve_cache.get(key)
+    if v is not None:
+        return v
     for root in root_dirs:
         p = os.path.join(root, rel.replace("/", os.sep))
         if os.path.exists(p):
+            _resolve_cache[key] = p
+            if len(_resolve_cache) > 8192:
+                _resolve_cache.clear()
             return p
     return None
 
@@ -2134,9 +2207,9 @@ class LevelsTxt:
         return True
 
     def add_set(self, name):
-        """文件末尾新建一个 set 段（带空行分隔），返回新的 SetBlock。"""
-        self.lines.append(Line(""))
+        """文件末尾新建一个 set 段（空行由 _normalize_spacing 补齐）。"""
         self.lines.append(Line(canon("set", [name], "\t")))
+        self._normalize_spacing()
         self._parse()
         return self.block_by_name(name)
 
@@ -2150,18 +2223,24 @@ class LevelsTxt:
             idx = max(idx, st[0] + 1)
         return idx
 
-    def add_file(self, block, relpath, after=None):
-        """给 set 加一条 file 行；after 给定时固定插到该关卡后面。"""
+    def add_file(self, block, relpath, after=None, before=None):
+        """给 set 加一条 file 行。after=关卡 插到它后面；before=关卡 插到
+        它前面（连同它的 branch/z 一起算块首）；都不给就插到 set 末尾。"""
         if after is not None and 0 <= after.line < len(self.lines) \
                 and self.lines[after.line].cmd() == "file":
             idx = after.line + 1
+        elif before is not None and 0 <= before.line < len(self.lines) \
+                and self.lines[before.line].cmd() == "file":
+            idxs = self._entry_indices(before)
+            idx = idxs[0] if idxs else before.line
         else:
             idx = self._set_insert_idx(block)
-        self.lines.insert(idx, Line(canon("file", [relpath],
-                                          self._file_sep())))
+        new_ln = Line(canon("file", [relpath], self._file_sep()))
+        self.lines.insert(idx, new_ln)
+        self._normalize_spacing()
         self._parse()
         for e in self.entries:
-            if e.line == idx:
+            if self.lines[e.line] is new_ln:
                 return e
         return None
 
@@ -2176,17 +2255,61 @@ class LevelsTxt:
                 idxs.append(k)
         return sorted(set(idxs))
 
+    def _normalize_spacing(self):
+        """统一空行：每个关卡定义块（branch/z/file）彼此之间恰好一个空行。
+
+        只增删空行；非空行原样、原序保留（Line 对象**不复制**，调用方可按
+        对象身份找回移动过的行）。「全局设置区」（第一个 set/branch/scene/
+        next/end/z/file 之前）原样保留；之后的 body 区重排为：块首行前一个
+        空行、其余位置不留空行。本方法**不解析**，由调用方随后 _parse()。
+        """
+        body_start = None
+        for i, ln in enumerate(self.lines):
+            if ln.cmd() in ("set", "branch", "scene", "next", "end", "z",
+                            "file"):
+                body_start = i
+                break
+        if body_start is None:            # 纯设置文件：没有块，不动
+            return
+        out = []
+        prev_cmd = None
+        have_sig = False                   # 首个非空行前不加空行
+        for i, ln in enumerate(self.lines):
+            if i < body_start:             # 全局设置区：原样保留（含空行）
+                out.append(ln)
+                if not ln.is_blank():
+                    have_sig = True
+                    prev_cmd = ln.cmd()
+                continue
+            if ln.is_blank():              # body 区空行统一重排
+                continue
+            c = ln.cmd()
+            is_start = c in ("set", "branch", "scene", "next", "end") \
+                or (c == "z" and prev_cmd != "branch") \
+                or (c == "file" and prev_cmd not in ("branch", "z"))
+            if is_start and have_sig and not out[-1].is_blank():
+                out.append(Line(""))
+            out.append(ln)
+            have_sig = True
+            prev_cmd = c
+        self.lines = out
+
     def duplicate_entry(self, e):
         """在原关卡后复制 file + branch + z，返回新的 LevelRef。"""
         idxs = self._entry_indices(e)
         if not idxs:
             return None
         copied = [Line(self.lines[i].raw) for i in idxs]
+        file_offset = idxs.index(e.line)
+        new_file_obj = copied[file_offset]
         at = e.line + 1
         self.lines[at:at] = copied
+        self._normalize_spacing()
         self._parse()
-        file_line = at + idxs.index(e.line)
-        return next((x for x in self.entries if x.line == file_line), None)
+        for x in self.entries:
+            if self.lines[x.line] is new_file_obj:
+                return x
+        return None
 
     def move_entry(self, e, target, after=False):
         """把关卡连同 branch / z 移到 target 前或后，支持跨 set。"""
@@ -2194,24 +2317,81 @@ class LevelsTxt:
         dst = self._entry_indices(target)
         if not src or not dst or e.line == target.line:
             return e
+        file_obj = self.lines[e.line]
         at = target.line + 1 if after else dst[0]
-        moved = [Line(self.lines[i].raw) for i in src]
-        file_offset = src.index(e.line)
+        moved = [self.lines[i] for i in src]
         for i in sorted(src, reverse=True):
             del self.lines[i]
         at -= sum(1 for i in src if i < at)
         self.lines[at:at] = moved
+        self._normalize_spacing()
         self._parse()
-        file_line = at + file_offset
-        return next((x for x in self.entries if x.line == file_line), None)
+        for x in self.entries:
+            if self.lines[x.line] is file_obj:
+                return x
+        return None
+
+    def move_sub_line(self, line_idx, target_line_idx, after=False):
+        """移动一个结构子段行（scene / next / end）到 target 前/后，
+        返回移动后的新行下标（找不到返回 None）。"""
+        if not (0 <= line_idx < len(self.lines)) \
+                or not (0 <= target_line_idx < len(self.lines)) \
+                or line_idx == target_line_idx:
+            return None
+        ln = self.lines[line_idx]
+        del self.lines[line_idx]
+        if target_line_idx > line_idx:
+            target_line_idx -= 1
+        if after:
+            target_line_idx += 1
+        target_line_idx = max(0, min(len(self.lines), target_line_idx))
+        self.lines.insert(target_line_idx, ln)
+        self._normalize_spacing()
+        self._parse()
+        for i, x in enumerate(self.lines):
+            if x is ln:
+                return i
+        return None
+
+    def move_set_block(self, name, target_name, after=False):
+        """把一个 set（及其下所有关卡/结构子段）整体移到目标 set 前/后。"""
+        if not name or name == target_name:
+            return False
+        lines = sorted(b.line for b in self.set_blocks)
+        src = next((b.line for b in self.set_blocks if b.name == name), None)
+        if src is None:
+            return False
+        src_end = next((x for x in lines if x > src), len(self.lines))
+        moved = self.lines[src:src_end]              # 整段 set 块
+        del self.lines[src:src_end]
+        self._parse()
+        tgt = next((b.line for b in self.set_blocks if b.name == target_name), None)
+        if tgt is None:
+            self.lines.extend(moved)                 # 目标没了：追加到末尾
+        else:
+            if after:
+                lines2 = sorted(b.line for b in self.set_blocks)
+                tgt_end = next((x for x in lines2 if x > tgt), len(self.lines))
+                at = tgt_end
+            else:
+                at = tgt
+            self.lines[at:at] = moved
+        self._normalize_spacing()
+        self._parse()
+        return True
 
     def add_sub(self, block, cmd, args):
         """往 set 末尾插一条额外子段（branch / scene / next / end…），
         返回插入行下标。"""
         idx = self._set_insert_idx(block)
-        self.lines.insert(idx, Line(canon(cmd, args, "\t")))
+        new_ln = Line(canon(cmd, args, "\t"))
+        self.lines.insert(idx, new_ln)
+        self._normalize_spacing()
         self._parse()
-        return idx
+        for i, ln in enumerate(self.lines):
+            if ln is new_ln:
+                return i
+        return -1
 
     def del_entry(self, e):
         """删掉一条关卡记录：连带只属于它的 branch / z 行。"""
@@ -2220,6 +2400,7 @@ class LevelsTxt:
             return
         for i in sorted(doomed, reverse=True):
             del self.lines[i]
+        self._normalize_spacing()
         self._parse()
 
 
