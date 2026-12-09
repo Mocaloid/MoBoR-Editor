@@ -9,6 +9,7 @@ import re
 import sys
 
 from PyQt5.QtCore import QUrl, Qt
+from PyQt5.QtGui import QDesktopServices
 from PyQt5.QtWidgets import (QHBoxLayout, QLabel, QLineEdit, QListWidget,
                              QListWidgetItem, QPushButton, QSplitter,
                              QTextBrowser, QVBoxLayout, QWidget)
@@ -78,6 +79,32 @@ dd { margin:2px 0 2px 22px; }
 HEAD_RE = re.compile(r"<h([123])[^>]*>(.*?)</h\1>", re.S)
 ID_RE = re.compile(r'id="([^"]+)"')
 
+# ---- 「软件介绍」章节（插在手册章节之前，同层级）----
+INTRO_HTML = """
+<h1><span id="intro">软件介绍</span></h1>
+<p>本软件为 AI 辅助的 Vibe Coding 产物，主体代码由大模型完成，现开源发布。</p>
+<h3>主力模型</h3>
+<ul>
+<li>DeepSeek -v4.1-Flash</li>
+<li>DeepSeek -v4.1-Pro</li>
+<li>Kimi K3</li>
+<li>Kimi-K3.1</li>
+</ul>
+<h3>软件</h3>
+<ul>
+<li>WorkBuddy</li>
+<li>DeepSeek Harness</li>
+</ul>
+<h3>发布者</h3>
+<p>Mocaloid（@全部变成MOC）</p>
+<h3>链接</h3>
+<ul>
+<li>Github：<a href="https://github.com/Mocaloid/MoBoR-Editor">https://github.com/Mocaloid/MoBoR-Editor</a></li>
+<li>Bilibili 个人主页：<a href="https://space.bilibili.com/412584320">https://space.bilibili.com/412584320</a>（疑问与 BUG 反馈请私信）</li>
+</ul>
+<h1><span id="intro">OpenBOR 手册</span></h1>
+"""
+
 
 def _strip_tags(s):
     return re.sub(r"<[^>]+>", "", s).strip()
@@ -127,16 +154,14 @@ def build_page():
     except OSError:
         return None, []
     body = _extract_body(html)
+    body = INTRO_HTML + body
     toc = _headings(body)
-    title = "OpenBOR 手册"
     page = (
         '<!DOCTYPE html><html><head><meta charset="utf-8">'
-        "<title>%s</title><style>%s</style></head><body><div id=\"page\">"
-        '<div id="top"><h1>%s</h1>'
-        "<p>OpenBOR 官方手册（本地副本）　·　左侧目录可跳转，"
-        "上方搜索框可查找关键字</p>"
+        "<style>%s</style></head><body><div id=\"page\">"
+        '<div id="top">'
         "</div>%s</div></body></html>"
-        % (title, PAGE_CSS, title, body))
+        % (PAGE_CSS, body))
     try:
         with open(VIEW_HTML, "w", encoding="utf-8") as fp:
             fp.write(page)
@@ -152,7 +177,7 @@ class ManualWindow(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent, Qt.Window)
-        self.setWindowTitle("OpenBOR 手册（本地副本）")
+        self.setWindowTitle("帮助")
         self.resize(1150, 800)
         self.use_web = QWebEngineView is not None
         self._zoom = 1.0
@@ -224,6 +249,17 @@ class ManualWindow(QWidget):
         sp.addWidget(self.toc_list)
 
         self.view = QWebEngineView() if self.use_web else QTextBrowser()
+        if self.use_web:
+            try:
+                from PyQt5.QtWebEngineWidgets import QWebEnginePage
+                self.view.page().setLinkDelegationPolicy(
+                    QWebEnginePage.DelegateAllLinks)
+                self.view.page().linkClicked.connect(
+                    lambda url: QDesktopServices.openUrl(url))
+            except Exception:
+                pass   # 老版本不支持链接委托：链接在视图内打开
+        else:
+            self.view.setOpenExternalLinks(True)
         sp.addWidget(self.view)
         sp.setSizes([250, 900])
         sp.setStretchFactor(0, 0)
