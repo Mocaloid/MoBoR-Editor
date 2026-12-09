@@ -135,14 +135,15 @@ class SlamActor(Actor):
 
         照抄引擎 adjust_bind()：x 偏移是**施技者面朝的方向**，
         施技者朝左时这个偏移要用 -dx（否则人会跑到背后去）。
+        施技者跳跃时，受击方也要跟着一起升/降（把施技者离地高度加上）。
         """
         if not self.bind:
             return
         host, dx, dz, dy = self.bind
-        hx, hz, _hy = host.pos()
+        hx, hz, hy = host.pos()
         sgn = 1.0 if host.direction == 1 else -1.0
         self.base_x, self.base_z = hx + sgn * dx, hz + dz
-        self.air = dy
+        self.air = dy + hy
 
     def snap_to_frame(self, i):
         """updateframe：跳到第 i 帧，并**从这一帧重新开始计时**。
@@ -1070,6 +1071,7 @@ class SlamPreview(QWidget):
         self._hl_frame = None          # 命令表当前高亮到第几帧
         self._live_override = None     # (line, [args]) 参数对话框实时预览
         self._drag_pos = None          # 拖动受击方时的临时位置
+        self._slam_hit_frame = None    # 追加攻击：施技者当前帧已命中过的帧号
         # 本窗口**独立**的撤销栈：改 @cmd 参数 / 插命令 / 删命令都走它，
         # 不和主程序的撤销栈混用（主程序那份不动）
         self._undo = []
@@ -1249,6 +1251,7 @@ class SlamPreview(QWidget):
         self.stop_play()
         self.actors = []
         self.fx = []
+        self._slam_hit_frame = None
         if self.anim is None:
             self.main = None
             self.scene.update()
@@ -1391,14 +1394,35 @@ class SlamPreview(QWidget):
         if self.main is None:
             return False
         changed = self.main.tick()           # 施技者换帧？
-        if changed:
+        landed = self._main_jump_land()      # 空中帧内落地 → 跳 landframe
+        if changed or landed:
             self.sim.on_frame(self.main.frame)
         self.sim.tick()
         v = self.victim
         if v is not None:
             if v.tick():                     # 受击方自己的帧走完了
                 self.sim.on_victim_anim_end()
-        return changed
+        return changed or landed
+
+    def _main_jump_land(self):
+        """施技者空中帧内落地 → 跳到 landframe（不等本帧 delay 完）。
+
+        返回 True 表示跳了帧（和普通换帧一样要触发 on_frame）。
+        """
+        m = self.main
+        track = getattr(m, "track", None) if m is not None else None
+        if track is None or not m.frames:
+            return False
+        lt = track.land_tick_at(m.frame)
+        if lt is None or m.tick_elapsed() < lt:
+            return False
+        land = track.jump.get("land")
+        if land is None or land[0] >= len(m.frames):
+            return False
+        m.frame = land[0]
+        m.wait = bd.delay_of(m.frames[m.frame])
+        m.done = False
+        return True
 
     def _tick(self):
         if self.play_mode is None:
@@ -1407,6 +1431,7 @@ class SlamPreview(QWidget):
         if self._step():
             self.timeline.ensure_visible(self.main.frame)
             self._highlight_cmd_frame(self.main.frame)
+        self._check_slam_hit()          # 追加攻击：被扔出去后攻击框可命中
         self._flush_log()
         self._fill_progress()
         if self.scene.follow and self.main is not None:
@@ -1421,6 +1446,48 @@ class SlamPreview(QWidget):
                 self.stop_play()
         self.scene.update()
         self.timeline.update()
+
+    # ---------------- 追加攻击（被扔出去后的攻击框命中） ----------------
+    def _check_slam_hit(self):
+        """摔技后的追加攻击：施技者攻击框 vs 受击方 bbox。
+
+        slamstart ~ throw 之间受击方被抓住（bind 非空）时**忽略**碰撞；
+        被扔出去（flying / thrown_state）后恢复常规碰撞，让后续的
+        attack box 能击中还浮在空中的实体。
+        """
+        m, v = self.main, self.victim
+        if m is None or v is None or m.cur is None or v.cur is None:
+            return
+        if v.bind is not None:
+            return                      # 被抓：忽略攻击框碰撞
+        if self._slam_hit_frame == m.frame:
+            return                      # 本帧已经命中过，不重复
+        atk = bd.attack_box(m.cur)
+        if atk is None:
+            return
+        bb = bd.bbox_of(v.cur)
+        if bb is None:
+            return
+        mb = m.scene_box(atk[:4] + (atk[6] or 40,))
+        vb = v.scene_box(bb)
+        if not bd.boxes_overlap(mb, vb):
+            return
+        self._slam_hit_frame = m.frame
+        self._slam_hit(atk, bd.overlap_point(mb, vb))
+
+    def _slam_hit(self, atk, pt):
+        v = self.victim
+        if v is None or self.sim is None:
+            return
+        drop = 1 if atk[5] >= 1 else 0
+        self.sim.damage(atk[4], drop, ATK_VALUES.get("ATK_NORMAL", 0),
+                        self.main.frame, "追加攻击")
+        v.flash = 6
+        self.fx.append({"kind": "burst", "x": pt[0], "y": pt[1],
+                        "z": pt[2], "t": 0, "life": 14})
+        self.sim.say("i", f"追加攻击命中：伤害 {atk[4]}"
+                     f"（{'击倒' if drop else '受击'}）",
+                     self.main.frame)
 
     # ---------------- 双动画进度对照 ----------------
     def _prog_cells(self, a, state):
