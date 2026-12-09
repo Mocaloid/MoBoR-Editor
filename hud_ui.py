@@ -890,12 +890,18 @@ class HudPanel(QWidget):
             self.progress.setVisible(False)
 
     # ---------------- 撤销 / 重做 ----------------
+    @staticmethod
+    def _deep_ent(d):
+        """深拷贝一层：list/tuple 复制成 list，其它（如 nolife 的 int）原样。"""
+        out = {}
+        for f, v in (d or {}).items():
+            out[f] = list(v) if isinstance(v, (list, tuple)) else v
+        return out
+
     def _ent_snap(self):
         """实体重定义（内存 + 待写回）的可序列化快照。"""
-        ov = {k: {f: list(v) for f, v in d.items()}
-              for k, d in self._ent_overrides.items()}
-        pending = {p: {f: list(v) for f, v in d.items()}
-                   for p, d in self._ent_pending.items()}
+        ov = {k: self._deep_ent(d) for k, d in self._ent_overrides.items()}
+        pending = {p: self._deep_ent(d) for p, d in self._ent_pending.items()}
         return (ov, pending)
 
     def _cur_snap(self):
@@ -941,10 +947,8 @@ class HudPanel(QWidget):
             self.model.lifebar_lines = [bl.Line(x) for x in lb.splitlines()] \
                 if lb else []
             ov, pending = ent
-            self._ent_overrides = {k: {f: list(v) for f, v in d.items()}
-                                   for k, d in ov.items()}
-            self._ent_pending = {p: {f: list(v) for f, v in d.items()}
-                                 for p, d in pending.items()}
+            self._ent_overrides = {k: self._deep_ent(d) for k, d in ov.items()}
+            self._ent_pending = {p: self._deep_ent(d) for p, d in pending.items()}
         finally:
             self._loading = False
         self._refresh_all()
