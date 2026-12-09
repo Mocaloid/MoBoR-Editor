@@ -1225,6 +1225,8 @@ class ProjectPanel(QWidget):
         btn_import.clicked.connect(mw.import_dialog)
         btn_open = QPushButton("打开文件夹…")
         btn_open.clicked.connect(mw.open_folder)
+        v.addWidget(QLabel("仅提供索引图预览、色表编辑，及基本绘图功能"))
+        v.addWidget(QLabel("无法取代Photoshop等软件的高级编辑功能"))
         v.addWidget(btn_new)
         v.addWidget(btn_import)
         v.addWidget(btn_open)
