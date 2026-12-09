@@ -8,7 +8,7 @@
 import os
 import difflib
 
-from PyQt5.QtCore import QEvent, QPointF, QRect, QRectF, Qt
+from PyQt5.QtCore import QEvent, QPointF, QRect, QRectF, Qt, QTimer
 from PyQt5.QtGui import (QBrush, QColor, QCursor, QFont, QFontMetrics,
                          QPainter, QPen, QPixmap, QPolygonF, QTextCursor)
 from PyQt5.QtWidgets import (QAbstractItemView, QApplication, QCheckBox,
@@ -86,11 +86,11 @@ class LevelHighlighter(BorHighlighter):
 
 # ============================================================ 关卡树拖动柄
 class LevelTreeDelegate(QStyledItemDelegate):
-    """只在真正的关卡条目右端画 ≡；设置子节点不显示拖动柄。"""
+    """在关卡条目 / 结构子段 / set 条目右端画 ≡；关卡信息子节点不显示。"""
 
     def paint(self, painter, option, index):
         super().paint(painter, option, index)
-        if index.data(Qt.UserRole + 1) != "level":
+        if index.data(Qt.UserRole + 1) not in ("level", "sub", "set"):
             return
         r = QRect(option.rect)
         r.setLeft(r.right() - LevelTreeWidget.HANDLE_WIDTH + 1)
@@ -101,26 +101,36 @@ class LevelTreeDelegate(QStyledItemDelegate):
 
 
 class LevelTreeWidget(QTreeWidget):
-    """关卡树：只有按住条目右端 ≡ 才能拖动，拖放交给数据层排序。"""
+    """关卡树：按住条目右端 ≡ 才能拖动，拖放交给数据层排序。
+
+    - 关卡条目：关卡级重排（可跨 set）
+    - 结构子段（scene / next / end）：结构子段级重排
+    - set：set 级重排（整块移动）
+    拖放用**自绘插入线**指示落点，松手后才真正移动并写回 levels.txt。
+    """
 
     HANDLE_WIDTH = 28
+    DROP_COLOR = QColor(255, 140, 0)
+    DRAG_KINDS = ("level", "sub", "set")
 
     def __init__(self, panel):
         super().__init__(panel)
         self.panel = panel
         self._press_handle = False
-        self._drag_ref = None
+        self._drag = None              # (kind, payload)：拖动源
+        self._drop_indicator = None    # (y, after)：自绘插入线的 y（viewport 坐标）
+        self._drop_target = None       # (kind, payload, after)：当前落点
         self._level_delegate = LevelTreeDelegate(self)
         self.setItemDelegate(self._level_delegate)
         self.setDragEnabled(True)
         self.setAcceptDrops(True)
         self.viewport().setAcceptDrops(True)
-        self.setDragDropMode(QAbstractItemView.InternalMove)
+        self.setDragDropMode(QAbstractItemView.DragDrop)
         self.setDefaultDropAction(Qt.MoveAction)
-        self.setDropIndicatorShown(True)
+        self.setDropIndicatorShown(False)
 
     def handle_rect(self, item):
-        if item is None or item.data(0, Qt.UserRole + 1) != "level":
+        if item is None or item.data(0, Qt.UserRole + 1) not in self.DRAG_KINDS:
             return QRect()
         r = self.visualRect(self.indexFromItem(item, 0))
         if not r.isValid():
@@ -148,38 +158,152 @@ class LevelTreeWidget(QTreeWidget):
         self._press_handle = False
         super().mouseReleaseEvent(e)
 
+    def _payload(self, kind, data):
+        if not data:
+            return None
+        if kind == "level":
+            return data[1] if data[0] == "file" else None
+        if kind == "sub":
+            return data[1] if data[0] == "sub" else None
+        if kind == "set":
+            return data[1] if data[0] == "set" else None
+        return None
+
     def startDrag(self, supported_actions):
         it = self.currentItem()
-        # mousePress 已精确判断按下坐标；这里再确认条目类型，防止从
-        # 文本区域、set 节点或设置子节点开始拖动。
-        if not self._press_handle or it is None \
-                or it.data(0, Qt.UserRole + 1) != "level":
+        kind = it.data(0, Qt.UserRole + 1) if it is not None else None
+        if not self._press_handle or kind not in self.DRAG_KINDS:
             return
-        data = it.data(0, Qt.UserRole)
-        if not data or data[0] != "file":
+        payload = self._payload(kind, it.data(0, Qt.UserRole))
+        if payload is None:
             return
-        self._drag_ref = data[1]
+        self._drag = (kind, payload)
         self._press_handle = False
         super().startDrag(supported_actions)
+        self._drag = None
+        self._drop_target = None
+        self._drop_indicator = None
+        self.viewport().update()
 
-    def dropEvent(self, e):
-        source = self._drag_ref
-        self._drag_ref = None
-        self._press_handle = False
-        target_item = self.itemAt(e.pos())
-        target_data = (target_item.data(0, Qt.UserRole)
-                       if target_item is not None else None)
-        if source is None or not target_data or target_data[0] != "file" \
-                or target_item.data(0, Qt.UserRole + 1) != "level":
+    # ---------------- 落点计算（自绘插入线） ----------------
+    def _drag_item_at(self, pos):
+        it = self.itemAt(pos)
+        while it is not None and it.data(0, Qt.UserRole + 1) not in self.DRAG_KINDS:
+            it = it.parent()
+        if it is None:
+            return None
+        kind = it.data(0, Qt.UserRole + 1)
+        data = it.data(0, Qt.UserRole)
+        return it, kind, data
+
+    def _update_drop(self, pos):
+        self._drop_target = None
+        self._drop_indicator = None
+        if self._drag is None:
+            return
+        sk = self._drag[0]
+        hit = self._drag_item_at(pos)
+        if hit is None:
+            return
+        it, kind, data = hit
+        # 目标类型校验
+        if sk == "level":
+            ok = kind == "level"
+        elif sk == "sub":
+            ok = kind in ("sub", "level")
+        elif sk == "set":
+            ok = kind == "set"
+        else:
+            ok = False
+        if not ok:
+            return
+        payload = self._payload(kind, data)
+        if payload is None:
+            return
+        r = self.visualRect(self.indexFromItem(it, 0))
+        if not r.isValid():
+            return
+        after = pos.y() >= r.center().y()
+        y = (r.top() + r.height()) if after else r.top()
+        self._drop_target = (kind, payload, after)
+        self._drop_indicator = (y, after)
+
+    def dragEnterEvent(self, e):
+        if self._drag is None or e.source() is not self:
             e.ignore()
             return
-        r = self.visualRect(self.indexFromItem(target_item, 0))
-        after = e.pos().y() >= r.center().y()
-        if self.panel.move_level_entry(source, target_data[1], after=after):
-            e.setDropAction(Qt.MoveAction)
-            e.accept()
-        else:
+        super().dragEnterEvent(e)
+        self._update_drop(e.pos())
+        self.viewport().update()
+        e.acceptProposedAction()
+
+    def dragMoveEvent(self, e):
+        if self._drag is None or e.source() is not self:
             e.ignore()
+            return
+        super().dragMoveEvent(e)
+        self._update_drop(e.pos())
+        self.viewport().update()
+        e.acceptProposedAction()
+
+    def dragLeaveEvent(self, e):
+        self._drop_target = None
+        self._drop_indicator = None
+        self.viewport().update()
+        super().dragLeaveEvent(e)
+
+    def dropEvent(self, e):
+        source = self._drag
+        self._drag = None
+        self._press_handle = False
+        self._drop_target = None
+        self._drop_indicator = None
+        self.viewport().update()
+        if source is None:
+            e.ignore()
+            return
+        self._update_drop(e.pos())
+        target = self._drop_target
+        self._drop_target = None
+        self._drop_indicator = None
+        if target is None:
+            e.ignore()
+            return
+        sk, spayload = source
+        tk, tpayload, after = target
+        e.setDropAction(Qt.MoveAction)
+        e.accept()
+        QTimer.singleShot(0, lambda: self._do_move(sk, spayload, tk, tpayload,
+                                                   after))
+
+    def _do_move(self, sk, spayload, tk, tpayload, after):
+        if sk == "level" and tk == "level":
+            self.panel.move_level_entry(spayload, tpayload, after=after)
+        elif sk == "sub":
+            tline = tpayload if tk == "sub" else tpayload.line
+            self.panel.move_level_sub(spayload, tline, after=after)
+        elif sk == "set" and tk == "set":
+            self.panel.move_set_block_entry(spayload, tpayload, after=after)
+
+    def paintEvent(self, e):
+        super().paintEvent(e)
+        ind = self._drop_indicator
+        if ind is None:
+            return
+        y, _after = ind
+        vp = self.viewport()
+        p = QPainter(vp)
+        try:
+            p.setRenderHint(QPainter.Antialiasing, True)
+            pen = QPen(self.DROP_COLOR, 2)
+            p.setPen(pen)
+            p.drawLine(0, y, vp.width(), y)
+            # 线头圆点：把「插到这一行」的位置再强调一次
+            p.setPen(Qt.NoPen)
+            p.setBrush(QBrush(self.DROP_COLOR))
+            p.drawEllipse(QPointF(6.0, float(y)), 3.5, 3.5)
+        finally:
+            p.end()
 
 
 # ============================================================ 关卡画布
@@ -2752,8 +2876,8 @@ class LevelPanel(QWidget):
         self.lbl_item_thumb = QLabel()
         self.lbl_item_thumb.setFixedSize(ITEM_TH_W, ITEM_TH_H)
         self.lbl_item_thumb.setAlignment(Qt.AlignCenter)
-        self.lbl_item_thumb.setToolTip("掉落物品的 idle 首帧"
-                                       "（非背景像素最大外接矩形）")
+        #self.lbl_item_thumb.setToolTip("掉落物品的 idle 首帧"
+        #                               "（非背景像素最大外接矩形）")
         self.ck_map = QCheckBox()
         self.sp_map = self._spin(0, 14)
         self.ed_weapon = QLineEdit()
@@ -2893,9 +3017,21 @@ class LevelPanel(QWidget):
         return True
 
     def auto_sync(self):
-        """切到本页且还没载入过就自动跟随（不做任何弹窗）。"""
+        """切到本页时：还没载入过就自动跟随；文件在别处（如界面设置页）
+        被改过且当前没未保存修改，就静默重载。"""
         if self.levels is None:
             self.sync_from_bor(silent=True)
+            return
+        if self.levels_path and os.path.isfile(self.levels_path) \
+                and not self._dirty():
+            try:
+                with open(self.levels_path, "r", encoding="utf-8",
+                          errors="replace") as fp:
+                    disk = fp.read()
+            except OSError:
+                disk = None
+            if disk is not None and disk != self.levels.to_text():
+                self._do_load(self.levels_path)
 
     def lazy_follow_bor(self):
         """切回本页时：动画页导入的 data 目录跟当前 levels.txt 不是
@@ -3016,8 +3152,14 @@ class LevelPanel(QWidget):
             _rollback()
             return
         data = item.data(0, Qt.UserRole)
-        if not data or data[0] != "file":
-            _rollback()                     # set 节点 / 结构子段不可选
+        if not data:
+            _rollback()
+            return
+        if data[0] in ("set", "sub"):
+            # set / 结构子段：仅选中，不加载关卡、不刷新画布/编辑器
+            return
+        if data[0] != "file":
+            _rollback()                     # 其它不可选节点
             return
         e = data[1]
         # 有未保存的修改：切换前问一句（保存 / 放弃 / 取消）
@@ -3116,11 +3258,12 @@ class LevelPanel(QWidget):
         """改动**之前**喊一声：把当前状态压进撤销栈（连按不变就不压）。
 
         快照带上 levels.txt —— zmin / zmax 改的是 levels.txt 里那条 `z` 行，
-        不带它的话拖 z 线就没法 Ctrl+Z 了。
+        不带它的话拖 z 线就没法 Ctrl+Z 了。没打开关卡、只改 levels.txt
+        （重排 / 增删）也要能撤，所以 doc 为空不再提前返回。
         编辑器里敲了还没换行的字也先倒回文档，快照才是完整的。
         """
         self._sync_obj_text(push=False)
-        if self.doc is None:
+        if self.doc is None and self.levels is None:
             return
         cur = self._cur_snap()
         if self._undo and self._undo[-1] == cur:
@@ -3132,8 +3275,7 @@ class LevelPanel(QWidget):
 
     def undo(self):
         self._sync_obj_text(push=False)   # 刚敲完还没换行的字也算当前状态
-        d = self.doc
-        if d is None or not self._undo:
+        if not self._undo:
             self.status_tip("没有可撤销的操作")
             return
         self._redo.append(self._cur_snap())
@@ -3142,8 +3284,7 @@ class LevelPanel(QWidget):
 
     def redo(self):
         self._sync_obj_text(push=False)
-        d = self.doc
-        if d is None or not self._redo:
+        if not self._redo:
             self.status_tip("没有可重做的操作")
             return
         self._undo.append(self._cur_snap())
@@ -3184,8 +3325,13 @@ class LevelPanel(QWidget):
     # ---------------- 关卡树（set 层次） ----------------
     @staticmethod
     def _non_sel(it):
-        """set 节点 / 结构子段：能看见、能右键，但不能被选成当前关卡。"""
+        """伪根 / 关卡信息子节点：能看见、能右键，但不能被选中。"""
         it.setFlags(Qt.ItemIsEnabled)
+
+    @staticmethod
+    def _sel(it):
+        """set 节点 / 结构子段：可被选中，但不触发关卡载入。"""
+        it.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
 
     def _select_entry(self, path, ref=None):
         """选中指定关卡；ref 给定时按对象身份区分同路径的复制条目。"""
@@ -3233,9 +3379,10 @@ class LevelPanel(QWidget):
             if b.settings:
                 txt += f"　[{len(b.settings)} 项设置]"
             r = QTreeWidgetItem(tv, [txt])
-            r.setToolTip(0, "右键：修改 / 删除 / 添加基本设置，插入子段")
+            r.setToolTip(0, "右键：修改 / 删除 / 添加基本设置，插入子段\n可选中并整体拖动重排")
             r.setData(0, Qt.UserRole, ("set", b.name))
-            self._non_sel(r)
+            r.setData(0, Qt.UserRole + 1, "set")
+            self._sel(r)
             roots[b.name] = r
         ent_by_line = {e.line: e for e in self.levels.entries}
         cur_root = orphan
@@ -3282,11 +3429,12 @@ class LevelPanel(QWidget):
                 if cur_root is None:
                     continue
                 it = QTreeWidgetItem(cur_root, [ln.raw.strip()])
-                it.setToolTip(0, f"{c} 字段：右键删除"
+                it.setToolTip(0, f"{c} 字段：右键删除，可拖动重排"
                               + ("，双击改路径" if c == "scene" else ""))
                 it.setForeground(0, SUB_COLORS.get(c, MARK_DIM))
                 it.setData(0, Qt.UserRole, ("sub", i, c))
-                self._non_sel(it)
+                it.setData(0, Qt.UserRole + 1, "sub")
+                self._sel(it)
         self._expand_level_roots()
         if sel is not None:
             tv.setCurrentItem(sel)
@@ -3306,11 +3454,12 @@ class LevelPanel(QWidget):
             return
         m = QMenu(self)
         add_menu = None
-        a_copy = a_new = None
+        a_copy = a_new = a_new_front = None
         if data[0] == "set":
             b = self.levels.block_by_name(data[1])
             if b is None:
                 return
+            a_new_front = m.addAction("添加关卡（最前）")
             a_del = m.addAction("删除 set")
             a_edit = m.addAction("修改 set 设置…")
         elif data[0] == "sub":
@@ -3342,6 +3491,8 @@ class LevelPanel(QWidget):
             self.duplicate_level(data[1])
         elif act is a_new:
             self.new_level(after=data[1])
+        elif act is a_new_front:
+            self.new_level_front(self.levels.block_by_name(data[1]))
         elif a_edit is not None and act is a_edit:
             self._edit_set_settings(self.levels.block_by_name(data[1]))
         elif add_menu is not None and act.data() in ("next", "end", "scene"):
@@ -3694,13 +3845,24 @@ class LevelPanel(QWidget):
         # 工具栏 clicked 会传 checked=False，它不是右键传来的 LevelRef。
         if not isinstance(after, bl.LevelRef):
             after = None
+        self._add_level_from_dialog(after=after, front_block=None)
+
+    def new_level_front(self, block):
+        """在指定 set 的**最前面**加一个关卡（右键 set 用）。"""
+        self._add_level_from_dialog(after=None, front_block=block)
+
+    def _add_level_from_dialog(self, after=None, front_block=None):
         L = self.levels
         if L is None:
             self.status_tip("先载入 levels.txt")
             return
-        b = ((L.block_by_name(after.set_name) if after.set_name else None)
-             if after is not None else self._cur_set_block())
-        if b is None and after is None:
+        if after is not None:
+            b = (L.block_by_name(after.set_name) if after.set_name else None)
+        elif front_block is not None:
+            b = front_block
+        else:
+            b = self._cur_set_block()
+        if b is None:
             self.status_tip("先新建一个 set")
             return
         root = os.path.dirname(self.levels_path or "")
@@ -3718,12 +3880,20 @@ class LevelPanel(QWidget):
             "关卡 txt (*.txt);;所有文件 (*)")
         if not p:
             return
+        # levels.txt 里的 `file` 路径以**游戏根目录**（data 的上一级）为基准，
+        # 必须写成 `data/levels/xxx.txt` 这种带 `data/` 前缀的形式；之前拿
+        # data 目录本身当基准，结果少写 `data/`，游戏引擎读取会失败。
+        game_root = os.path.dirname(root)
         try:
-            rel = os.path.relpath(p, root).replace("\\", "/")
+            rel = os.path.relpath(p, game_root).replace("\\", "/")
         except ValueError:                # 不同盘符：退回绝对路径
             rel = p.replace("\\", "/")
         self._snapshot()
-        e = L.add_file(b, rel, after=after)
+        if front_block is not None:
+            first = b.entries[0] if b.entries else None
+            e = L.add_file(b, rel, before=first)
+        else:
+            e = L.add_file(b, rel, after=after)
         self._levels_edited()
         if e is not None:
             self._cur_path = ""
@@ -3737,12 +3907,20 @@ class LevelPanel(QWidget):
         if L is None or not isinstance(e, bl.LevelRef):
             return
         was_current = self.doc is not None and self.doc.ref is e
+        # 复制后空行会重排、行号会变：按 file 行对象身份找回原条目，
+        # 不能再用 old_line 去对行号。
+        orig_file_obj = (L.lines[e.line]
+                         if 0 <= e.line < len(L.lines) else None)
         self._snapshot()
-        old_line = e.line
         new = L.duplicate_entry(e)
         if new is None:
             return
-        original = next((x for x in L.entries if x.line == old_line), None)
+        original = None
+        if orig_file_obj is not None:
+            for x in L.entries:
+                if L.lines[x.line] is orig_file_obj:
+                    original = x
+                    break
         self._levels_edited(current_ref=original if was_current else None)
         self._cur_path = ""
         self._select_entry(new.path, new)   # 同路径也精确选中复制出来的那份
@@ -3760,6 +3938,28 @@ class LevelPanel(QWidget):
         if moved is None:
             return False
         self._levels_edited(current_ref=moved if moving_current else None)
+        return True
+
+    def move_level_sub(self, line_idx, target_line_idx, after=False):
+        """拖动结构子段（scene/next/end）落点：只移动 levels.txt 里的那一行。"""
+        L = self.levels
+        if L is None:
+            return False
+        self._snapshot()
+        if L.move_sub_line(line_idx, target_line_idx, after=after) is None:
+            return False
+        self._levels_edited()
+        return True
+
+    def move_set_block_entry(self, name, target_name, after=False):
+        """拖动 set 落点：整个 set 块（含关卡/子段）整体移动。"""
+        L = self.levels
+        if L is None:
+            return False
+        self._snapshot()
+        if not L.move_set_block(name, target_name, after=after):
+            return False
+        self._levels_edited()
         return True
 
     # ---------------- 属性表 ----------------
