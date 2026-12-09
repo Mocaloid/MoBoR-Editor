@@ -4892,17 +4892,10 @@ class LevelPanel(QWidget):
         m = self.main
         if b is None or m is None or not name:
             return
-        key = (name or "").lower()
-        for r in range(b.ent_list.count()):
-            it = b.ent_list.item(r)
-            ei = it.data(Qt.UserRole) if it is not None else None
-            if ei is not None and ei < len(b.entities) \
-                    and (b.entities[ei][0] or "").lower() == key:
-                m.tabs.setCurrentWidget(b)
-                if b.ent_list.currentRow() != r:
-                    b.ent_list.setCurrentRow(r)   # 触发载入（含未保存提示）
-                b.ent_list.setFocus()
-                return
+        loader = getattr(b, "load_entity_by_name", None)
+        if loader is not None and loader(name):
+            m.tabs.setCurrentWidget(b)
+            return
         self.status_tip(f"实体列表里没有 {name}"
                         "（先在动画编辑页导入 data 目录）")
 
