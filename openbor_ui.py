@@ -230,7 +230,23 @@ class EntItemDelegate(QStyledItemDelegate):
     SUB_COLOR_SEL = QColor(206, 212, 224)      # 选中行上换个浅灰
 
     def paint(self, p, opt, idx):
+        # load 实体：行首画一个 * 标记（仅标记，不参与检索），文字右移
+        is_load = bool(idx.data(Qt.UserRole + 2))
+        if is_load:
+            opt.rect = QRect(opt.rect.left() + 16, opt.rect.top(),
+                             max(0, opt.rect.width() - 16), opt.rect.height())
         super().paint(p, opt, idx)
+        if is_load:
+            sel = bool(opt.state & QStyle.State_Selected)
+            p.save()
+            f = QFont(opt.font)
+            f.setBold(True)
+            p.setFont(f)
+            p.setPen(QColor(255, 196, 42) if sel else QColor(176, 160, 60))
+            p.drawText(QRect(opt.rect.left() - 16, opt.rect.top(), 16,
+                             opt.rect.height()),
+                       Qt.AlignLeft | Qt.AlignVCenter, "*")
+            p.restore()
         if not idx.data(Qt.UserRole + 1):
             return
         sel = bool(opt.state & QStyle.State_Selected)
@@ -1903,7 +1919,12 @@ class OpenBorPanel(QWidget):
             return
         self._txt_original = self.doc.to_text()
         self.txt_edit.blockSignals(True)
-        self.txt_edit.setPlainText(self._txt_original)
+        # 长实体：大段换文本走分块重高亮，避免一次 setPlainText 卡住
+        hl = getattr(self, "highlighter", None)
+        if hl is not None:
+            hl.set_text_bulk(self._txt_original)
+        else:
+            self.txt_edit.setPlainText(self._txt_original)
         self.txt_edit.blockSignals(False)
         # setPlainText 会把光标带回开头，这里同步一下，免得误判成“换行了”
         self._txt_line = self.txt_edit.textCursor().blockNumber()
@@ -2196,7 +2217,12 @@ class OpenBorPanel(QWidget):
             return
         marks = self._diff_marks(old, new)
         self.txt_edit.blockSignals(True)
-        self.txt_edit.setPlainText(new)
+        # 长实体：对照模式每次改动都整段换文本，走分块重高亮，别同步卡住
+        hl = getattr(self, "highlighter", None)
+        if hl is not None:
+            hl.set_text_bulk(new)
+        else:
+            self.txt_edit.setPlainText(new)
         self.txt_edit.blockSignals(False)
         self._txt_line = self.txt_edit.textCursor().blockNumber()
         # 程序替它换了文本，就得同时把“已存盘基准”挪过来。
@@ -3136,19 +3162,29 @@ class OpenBorPanel(QWidget):
         return "被别的实体 load（加载者暂未被扫描到）"
 
     def _entity_kind(self, name):
-        """注册名当前在 models.txt 里的 load / know 状态。"""
-        if self.models is not None:
-            key = str(name or "").lower()
-            for kind, n, _rel in self.models.entities:
-                if n.lower() == key:
-                    return kind
-        return ""
+        """注册名当前在 models.txt 里的 load / know 状态（带缓存）。
+
+        按 models.entities 这个列表的身份失效缓存：models 没变时只做一次
+        O(1) 字典查找，避免 _rebuild_ent_list 对每个实体都 O(M) 遍历
+        models.entities（N 个实体 × M 条注册会 O(N·M)）。切 load/know、
+        增删注册都会换掉这个列表，缓存自动作废。
+        """
+        ents = self.models.entities if self.models is not None else None
+        cache = getattr(self, "_kind_cache", None)
+        key = (id(ents), len(ents)) if ents is not None else None
+        if cache is None or cache.get("_key") != key:
+            cache = {"_key": key}
+            if ents is not None:
+                for kind, n, _rel in ents:
+                    cache[str(n).lower()] = kind
+            self._kind_cache = cache
+        return cache.get(str(name or "").lower(), "")
 
     def _ent_item(self, i):
-        """按实体下标生成列表项；load 加星号，know 保持原名。"""
+        """按实体下标生成列表项；load 用委托画 * 标记（不参与检索），
+        know 保持原名。"""
         name, path, issues = self.entities[i]
-        label = "* " + name if self._entity_kind(name) == "load" else name
-        it = QListWidgetItem(label)
+        it = QListWidgetItem(name)
         errs = [m for s, m, _ in issues if s == ERR]
         warns = [m for s, m, _ in issues if s == WARN]
         if errs:
@@ -3166,6 +3202,8 @@ class OpenBorPanel(QWidget):
         else:
             it.setToolTip("")
         it.setData(Qt.UserRole, i)
+        # load 标记：只当标记用（画 *），不进入列表检索文本
+        it.setData(Qt.UserRole + 2, self._entity_kind(name) == "load")
         return it
 
     # ---------------- 列表右键菜单 ----------------
@@ -5910,6 +5948,30 @@ class OpenBorPanel(QWidget):
         self._refresh_all()
 
     # ---------------- 保存 / 重载 ----------------
+    def _ent_index_of_path(self, path):
+        """path → entities 下标（带缓存）。实体表稳定时 O(1)，避免每次编辑
+        都对几百个实体做 O(N) 线性扫描。"""
+        cache = getattr(self, "_ent_path_index", None)
+        key = (id(self.entities), len(self.entities))
+        if cache is None or cache.get("_key") != key:
+            cache = {"_key": key}
+            for i, (_n, p, _iss) in enumerate(self.entities):
+                if p:
+                    cache[p] = i
+            self._ent_path_index = cache
+        return cache.get(path)
+
+    def _ent_row_of(self, i):
+        """entities 下标 → 当前列表行号（带缓存，_ent_order 一变就重建）。"""
+        cache = getattr(self, "_ent_row_cache", None)
+        key = (id(self._ent_order), len(self._ent_order))
+        if cache is None or cache.get("_key") != key:
+            cache = {"_key": key}
+            for r, ei in enumerate(self._ent_order):
+                cache[ei] = r
+            self._ent_row_cache = cache
+        return cache.get(i)
+
     def _apply_validation_colors(self, issues):
         """把当前实体的校验结果同步回“实体列表”那一行的底色 / 提示。
 
@@ -5919,29 +5981,30 @@ class OpenBorPanel(QWidget):
         if self.doc is None:
             return
         path = self.doc.path
-        for i, (n, p, old) in enumerate(self.entities):
-            if p != path:
-                continue
-            self.entities[i] = (n, p, issues)
-            if i not in self._ent_order:
-                return
-            it = self.ent_list.item(self._ent_order.index(i))
-            if it is None:
-                return
-            errs = [m for s, m, _ in issues if s == ERR]
-            warns = [m for s, m, _ in issues if s == WARN]
-            if errs:
-                it.setBackground(ERR_BG)
-                it.setForeground(ERR_FG)
-            elif warns:
-                it.setBackground(WARN_BG)
-                it.setForeground(WARN_FG)
-            else:
-                # 真没问题了：底色和字色都要还原，不能只清底色留着红字
-                it.setBackground(QBrush())
-                it.setForeground(QBrush())
-            #it.setToolTip("\n".join(m for _, m, _ in issues) or "无问题")
+        i = self._ent_index_of_path(path)
+        if i is None:
             return
+        n = self.entities[i][0]
+        self.entities[i] = (n, path, issues)
+        row = self._ent_row_of(i)
+        if row is None:
+            return
+        it = self.ent_list.item(row)
+        if it is None:
+            return
+        errs = [m for s, m, _ in issues if s == ERR]
+        warns = [m for s, m, _ in issues if s == WARN]
+        if errs:
+            it.setBackground(ERR_BG)
+            it.setForeground(ERR_FG)
+        elif warns:
+            it.setBackground(WARN_BG)
+            it.setForeground(WARN_FG)
+        else:
+            # 真没问题了：底色和字色都要还原，不能只清底色留着红字
+            it.setBackground(QBrush())
+            it.setForeground(QBrush())
+        #it.setToolTip("\n".join(m for _, m, _ in issues) or "无问题")
 
     def _sync_entity_issues(self):
         """用当前 _cur_issues 刷新实体列表行颜色（每次重新校验后调用）。"""
