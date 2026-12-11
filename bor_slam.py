@@ -1370,7 +1370,7 @@ class SlamPreview(QWidget):
 
     def markers(self):
         out = {"jumpframe": [], "dropframe": [], "landframe": [],
-               "sound": set(), "spawn": set()}
+               "sound": set(), "spawn": set(), "slam": set()}
         if self.anim is None:
             return out
         j = bd.jump_cmds(self.anim)
@@ -1383,6 +1383,9 @@ class SlamPreview(QWidget):
         for i, fr in enumerate(self.anim.frames()):
             if any(c == "sound" for _, c, _ in fr["extras"]):
                 out["sound"].add(i)
+        for c in bd.anim_slam_calls(self.anim):
+            if c["frame"] >= 0:
+                out["slam"].add(c["frame"])
         return out
 
     def _step(self):
@@ -1432,6 +1435,7 @@ class SlamPreview(QWidget):
             self.timeline.ensure_visible(self.main.frame)
             self._highlight_cmd_frame(self.main.frame)
         self._check_slam_hit()          # 追加攻击：被扔出去后攻击框可命中
+        self._advance_fx()              # 白闪衰减 + 命中爆闪特效推进/过期
         self._flush_log()
         self._fill_progress()
         if self.scene.follow and self.main is not None:
@@ -1446,6 +1450,19 @@ class SlamPreview(QWidget):
                 self.stop_play()
         self.scene.update()
         self.timeline.update()
+
+    def _advance_fx(self):
+        """白闪衰减、命中爆闪特效推进并过期（与攻击预览一致）。
+
+        之前这里漏了 flash 衰减和 fx 推进：受击方白闪会一直停在满值（变成
+        一大片白块），命中爆闪也永远卡在第一帧。
+        """
+        for a in self.actors:
+            if getattr(a, "flash", 0) > 0:
+                a.flash -= 1
+        self.fx = [f for f in self.fx if f["t"] < f["life"]]
+        for f in self.fx:
+            f["t"] += 1
 
     # ---------------- 追加攻击（被扔出去后的攻击框命中） ----------------
     def _check_slam_hit(self):
@@ -1473,18 +1490,15 @@ class SlamPreview(QWidget):
         if not bd.boxes_overlap(mb, vb):
             return
         self._slam_hit_frame = m.frame
-        self._slam_hit(atk, bd.overlap_point(mb, vb))
+        self._slam_hit(atk)
 
-    def _slam_hit(self, atk, pt):
+    def _slam_hit(self, atk):
         v = self.victim
         if v is None or self.sim is None:
             return
         drop = 1 if atk[5] >= 1 else 0
         self.sim.damage(atk[4], drop, ATK_VALUES.get("ATK_NORMAL", 0),
                         self.main.frame, "追加攻击")
-        v.flash = 6
-        self.fx.append({"kind": "burst", "x": pt[0], "y": pt[1],
-                        "z": pt[2], "t": 0, "life": 14})
         self.sim.say("i", f"追加攻击命中：伤害 {atk[4]}"
                      f"（{'击倒' if drop else '受击'}）",
                      self.main.frame)
