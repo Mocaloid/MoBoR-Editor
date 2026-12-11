@@ -984,6 +984,8 @@ class EntityDoc:
             if i in skip:
                 continue
             if ln.cmd() == cmd_l:
+                if ln.args() == list(args):
+                    return                # 值和之前完全一样，不动
                 ln.set_args(cmd, args, in_anim=False)
                 return
         # 追加到 header 区末尾（同样用规范制表符）
