@@ -876,12 +876,22 @@ class BorTimeline(QWidget):
                 p.setPen(QColor(220, 224, 230))
                 p.drawText(QRectF(cell.right() - 16, cell.bottom() - 14, 14, 12),
                            Qt.AlignCenter, "🔊")
-            # 帧脚本标记：Times New Roman 斜体 f（点击可编辑脚本）
+            # 帧脚本标记：摔技页区分两种 f（摔技=金黄加粗斜体，其它=浅灰斜体）；
+            # 动画编辑页统一蓝色斜体
             if fr.get("script") or fr.get("atcmd"):
                 fnt = QFont("Times New Roman")
-                fnt.setItalic(True)
+                slam_marks = markers.get("slam")
+                if slam_marks is not None:
+                    fnt.setItalic(True)
+                    if i in slam_marks:
+                        fnt.setBold(True)
+                        p.setPen(QColor(255, 200, 50))
+                    else:
+                        p.setPen(QColor(150, 155, 165))
+                else:
+                    fnt.setItalic(True)
+                    p.setPen(QColor(150, 215, 255))
                 p.setFont(fnt)
-                p.setPen(QColor(150, 215, 255))
                 p.drawText(self._f_rect(cell, has_sound), Qt.AlignCenter, "f")
                 p.setFont(self.font())
             p.setPen(QPen(QColor(242, 201, 76), 2) if i == cur
@@ -1933,87 +1943,26 @@ class BorHighlighter(QSyntaxHighlighter):
     def __init__(self, parent, keywords=None):
         super().__init__(parent)
         self.kw_fmt = {}          # 类别 -> QTextCharFormat
-        for kind, (day, night) in KW_COLORS.items():
+        for kind, color in KW_COLORS.items():
             f = QTextCharFormat()
             f.setFontWeight(QFont.Bold)
-            f.setForeground(QColor(day))
+            f.setForeground(QColor(color))
             self.kw_fmt[kind] = f
         self._colors = dict(KW_COLORS)
         self.cm_fmt = QTextCharFormat()
         self.cm_fmt.setFontItalic(True)
         self.cm_fmt.setForeground(QColor(138, 143, 152))
         self.sc_fmt = QTextCharFormat()
-        self.sc_fmt.setForeground(QColor(139, 70, 199))
+        self.sc_fmt.setForeground(QColor(169, 108, 216))
         self._night = False
-        self._bulk = False         # 批量换文本时跳过逐块高亮
-        self._rh_block = None      # 分块 rehighlight 的当前块
-        self._rh_timer = None
 
     def set_night(self, on):
-        """夜间模式配色。
+        """夜间/日间模式：只改背景与普通文字（在编辑器 setStyleSheet 里）。
 
-        只更新格式颜色，然后**分块**重新高亮：长实体文件的 rehighlight()
-        是 O(全文字数)，一次做完会卡住几十上百毫秒；分块后每次只处理
-        一小段，界面保持流畅，可见区域在头几块内就换好色。
+        关键字 / 注释 / script 的高亮颜色保持日间配色不变，故这里不再改
+        色、也不再 rehighlight（否则每个模式切换都整篇重刷）。
         """
         self._night = on
-        idx = 1 if on else 0
-        for kind, pair in KW_COLORS.items():
-            self.kw_fmt[kind].setForeground(QColor(pair[idx]))
-        self.cm_fmt.setForeground(
-            QColor(122, 130, 144) if on else QColor(138, 143, 152))
-        self.sc_fmt.setForeground(
-            QColor(199, 146, 234) if on else QColor(139, 70, 199))
-        # 短文档直接整段重高亮，免得分块计时器的开销
-        if self.document() is not None \
-                and self.document().blockCount() <= 1000:
-            self.rehighlight()
-            return
-        self._start_chunk_rehighlight()
-
-    def _start_chunk_rehighlight(self):
-        doc = self.document()
-        if doc is None:
-            return
-        self._rh_block = doc.firstBlock()
-        if self._rh_timer is None:
-            self._rh_timer = QTimer(self)
-            self._rh_timer.setInterval(0)
-            self._rh_timer.timeout.connect(self._rehighlight_chunk)
-        self._rh_timer.start()
-
-    def _rehighlight_chunk(self):
-        """每次处理一小批块，避免一次 rehighlight() 把 UI 卡死。"""
-        budget = 300
-        while budget > 0 and self._rh_block is not None \
-                and self._rh_block.isValid():
-            self.rehighlightBlock(self._rh_block)
-            self._rh_block = self._rh_block.next()
-            budget -= 1
-        if self._rh_block is None or not self._rh_block.isValid():
-            if self._rh_timer is not None:
-                self._rh_timer.stop()
-            self._rh_block = None
-
-    def set_text_bulk(self, text):
-        """整段替换文本，但跳过一次同步 rehighlight，改成分块重高亮。
-
-        setPlainText 会触发全文 contentsChange，让 QSyntaxHighlighter 同步
-        逐块重跑一遍 highlightBlock —— 长实体文件会卡上百毫秒。这里在替换
-        期间置 _bulk 跳过，换完再分块补高亮，界面不卡。
-        """
-        doc = self.document()
-        if doc is None:
-            return
-        self._bulk = True
-        try:
-            doc.setPlainText(text)
-        finally:
-            self._bulk = False
-        if doc.blockCount() <= 1000:
-            self.rehighlight()
-        else:
-            self._start_chunk_rehighlight()
 
     def _classify(self, word):
         w = word.lower()
@@ -2058,8 +2007,6 @@ class BorHighlighter(QSyntaxHighlighter):
         return 1 if in_script else 0
 
     def highlightBlock(self, text):
-        if self._bulk:
-            return
         state = self.previousBlockState()
         if state < 0:
             state = 0
@@ -2459,11 +2406,11 @@ ATTACK_KWS = {
     "guardcost", "seal", "stun", "noreflect", "forcemap", "dot", "nokill",
     "damageonlanding",
 }
-KW_COLORS = {                      # 类别 -> (浅色, 夜间)
-    "header":  ("#1f5fd0", "#7fb3ff"),
-    "anim":    ("#0f7a52", "#5fd0a0"),      # 帧级命令
-    "animhdr": ("#12667a", "#63c7db"),      # 动画 Header 级命令（另一种色）
-    "attack":  ("#c0392b", "#ff8a7a"),
+KW_COLORS = {                      # 类别 -> 统一颜色（旧日/夜配色的中点）
+    "header":  "#4f89e7",
+    "anim":    "#37a579",          # 帧级命令
+    "animhdr": "#3a96aa",          # 动画 Header 级命令（另一种色）
+    "attack":  "#df6152",
 }
 
 
