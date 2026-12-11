@@ -254,18 +254,21 @@ class LevelTreeWidget(QTreeWidget):
 
     def dropEvent(self, e):
         source = self._drag
-        self._drag = None
         self._press_handle = False
+        if source is None:
+            self._drag = None
+            self._drop_target = None
+            self._drop_indicator = None
+            self.viewport().update()
+            e.ignore()
+            return
+        # 先算落点再清 _drag：_update_drop 依赖 self._drag 判断目标类型
+        self._update_drop(e.pos())
+        target = self._drop_target
+        self._drag = None
         self._drop_target = None
         self._drop_indicator = None
         self.viewport().update()
-        if source is None:
-            e.ignore()
-            return
-        self._update_drop(e.pos())
-        target = self._drop_target
-        self._drop_target = None
-        self._drop_indicator = None
         if target is None:
             e.ignore()
             return
@@ -1113,6 +1116,13 @@ class LevelMapCanvas(QWidget):
         o = d.objects[fallback]
         return float(o.at if o.at is not None else (o.abs_z or 0.0))
 
+    def _ungrouped_at(self, i, vert):
+        """无组实体在按组排列里用来分桶的 at 值（没有 at 就退回世界坐标）。"""
+        o = self.doc.objects[i]
+        if o.at is not None:
+            return float(o.at)
+        return float(o.abs_z if vert else o.abs_x)
+
     def _gs(self):
         """当前生效的 group 过滤（下标失效了就自动取消；NOGROUP = 无组伪组）。"""
         g = self.group_sel
@@ -1236,8 +1246,10 @@ class LevelMapCanvas(QWidget):
         out = []
         self._col_ord = {}
         self._col_cells = {}
+        self._col_ug_headers = []      # [(x, y, label)] 无组 at 分组的头标签
         gs = self._gs()
-        buckets = []                       # [(owner, [idx...])]，保持文件顺序
+        _sd, vert = d.scroll_dir()
+        buckets = []                       # [(key, [idx...])]，保持文件顺序
         seen = {}
         for i, o in enumerate(d.objects):
             if o.cmd != "spawn" or o.coords is None:
@@ -1245,13 +1257,17 @@ class LevelMapCanvas(QWidget):
             if gs is not None and not self._in_group(i, gs):
                 continue          # 只看某一个 group（含「无组」伪组）
             own = self._owner_of(i)
-            if own in seen:
-                buckets[seen[own]][1].append(i)
+            if own is None:
+                # 无组实体不再全部挤到 at=0：按各自的 at 值分桶（at 相同归一组）
+                key = ("u", round(self._ungrouped_at(i, vert)))
             else:
-                seen[own] = len(buckets)
-                buckets.append((own, [i]))
+                key = own
+            if key in seen:
+                buckets[seen[key]][1].append(i)
+            else:
+                seen[key] = len(buckets)
+                buckets.append((key, [i]))
         fm = QFontMetrics(self.font())
-        _sd, vert = d.scroll_dir()
         top = self._col_top()
         if vert:
             # 4.16-137 纵向卷轴：每组的行按该组 at 落在标尺对应的 y 上
@@ -1259,12 +1275,20 @@ class LevelMapCanvas(QWidget):
             # 同一 at 压了多个组时在 y 上错开 lane，避免叠成一坨。
             lanes = {}
             for _own, idxs in buckets:
-                g = self._group_z(_own, idxs[0])
+                if isinstance(_own, tuple) and _own[0] == "u":
+                    g = float(_own[1])
+                    is_ug = True
+                else:
+                    g = self._group_z(_own, idxs[0])
+                    is_ug = False
                 lane = lanes.get(round(g), 0)
                 lanes[round(g)] = lane + 1
                 y = max(top, self.sy(g)) + lane * (COL_ROW_H + 6) \
                     - self.row_scroll
                 x = COL_SIDE + 8 - self.scroll_x * self.zoom
+                if is_ug:
+                    self._col_ug_headers.append(
+                        (4.0, y, f"无组@at{int(round(g))}"))
                 for n, i in enumerate(idxs):
                     w = self._col_cell_w(fm, i, n)
                     self._col_cells[i] = QRectF(x, y, w, COL_ROW_H)
@@ -1280,6 +1304,9 @@ class LevelMapCanvas(QWidget):
                 lanes[round(gx)] = lane + 1
                 px = self.sx(gx) + lane * (COL_SIDE + 8)
                 y = top - self.row_scroll
+                if isinstance(_own, tuple) and _own[0] == "u":
+                    self._col_ug_headers.append(
+                        (px, y - 18.0, f"无组@at{int(round(gx))}"))
                 for n, i in enumerate(idxs):
                     w = self._col_cell_w(fm, i, n)
                     self._col_cells[i] = QRectF(px, y, w, COL_ROW_H)
@@ -1346,8 +1373,15 @@ class LevelMapCanvas(QWidget):
             else (curpos.y() - pstart.y())
         steps = int(round(dd / float(COL_ROW_H)))
         own = self._owner_of(i)
-        members = [k for k in self._col_cells
-                   if self._owner_of(k) == own]
+        if own is None:
+            # 无组实体按 at 分桶：只和同 at 的算同组，不能跨 at 拖
+            at = round(self._ungrouped_at(i, vert))
+            members = [k for k in self._col_cells
+                       if self._owner_of(k) is None
+                       and round(self._ungrouped_at(k, vert)) == at]
+        else:
+            members = [k for k in self._col_cells
+                       if self._owner_of(k) == own]
         members.sort(key=lambda k: self._col_ord.get(k, 0))
         if i not in members:
             return None
@@ -1496,6 +1530,12 @@ class LevelMapCanvas(QWidget):
             p.drawText(QRectF(cell.x() + THUMB_W + 8, cell.y(),
                               cell.width() - THUMB_W - 10, COL_ROW_H),
                        Qt.AlignLeft | Qt.AlignVCenter, txt)
+
+        # 无组实体按 at 分组的头标签（不是 group，只是一个提示性标记）
+        for hx, hy, lab in self._col_ug_headers:
+            p.setPen(QColor(200, 180, 255))
+            p.drawText(QRectF(hx, hy, COL_SIDE - 8, 16),
+                       Qt.AlignLeft | Qt.AlignVCenter, lab)
 
         if drag is not None:
             # 目标位：亮色半透明“落点” + 一条插入线 + #旧 → #新。
