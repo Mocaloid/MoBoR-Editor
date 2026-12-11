@@ -1027,13 +1027,8 @@ class HudPanel(QWidget):
                                    self._on_reload)
         self.btn_save = make_btn("保存", "把界面设置写回 levels.txt / lifebar.txt",
                                  self._on_save)
-        self.lbl_dirty = QLabel("")
-        self.lbl_dirty.setFixedWidth(76)
-        self.lbl_dirty.setAlignment(Qt.AlignCenter)
-        self.lbl_dirty.setProperty("role", "warnText")
         bar.addWidget(self.btn_reload)
         bar.addWidget(self.btn_save)
-        bar.addWidget(self.lbl_dirty)
         bar.addSpacing(10)
         self.progress = QProgressBar()
         self.progress.setVisible(False)
@@ -1052,6 +1047,16 @@ class HudPanel(QWidget):
         self.btn_bg = QPushButton("改背景色")
         self.btn_bg.clicked.connect(self._on_bg_color)
         bar.addWidget(self.btn_bg)
+        # 未保存标记：levels/lifebar 与实体重定义分别记录、分别显示，互不覆盖
+        self.lbl_dirty = QLabel("")
+        self.lbl_dirty.setFixedWidth(72)
+        self.lbl_dirty.setAlignment(Qt.AlignCenter)
+        self.lbl_dirty.setProperty("role", "warnText")
+        bar.addWidget(self.lbl_dirty)
+        self.lbl_dirty_ent = QLabel("")
+        self.lbl_dirty_ent.setFixedWidth(104)
+        self.lbl_dirty_ent.setAlignment(Qt.AlignCenter)
+        bar.addWidget(self.lbl_dirty_ent)
         bar.addStretch(1)
         v.addLayout(bar)
 
@@ -1730,15 +1735,21 @@ class HudPanel(QWidget):
         cur = self._cur_snap()
         has_levels = self._saved_snap is not None and cur != self._saved_snap
         has_entity = bool(self._ent_pending)
-        if has_entity:
-            self.lbl_dirty.setText("● 未保存（实体）")
-            self.lbl_dirty.setStyleSheet("color: #ff4bd8; font-weight: bold;")
-        elif has_levels:
+        # levels/lifebar 未保存（黄色）
+        if has_levels:
             self.lbl_dirty.setText("● 未保存")
             self.lbl_dirty.setStyleSheet("")
         else:
             self.lbl_dirty.setText("")
             self.lbl_dirty.setStyleSheet("")
+        # 实体重定义未保存（洋红），与上面分开显示、互不覆盖
+        if has_entity:
+            self.lbl_dirty_ent.setText("● 未保存（实体）")
+            self.lbl_dirty_ent.setStyleSheet(
+                "color: #ff4bd8; font-weight: bold;")
+        else:
+            self.lbl_dirty_ent.setText("")
+            self.lbl_dirty_ent.setStyleSheet("")
 
     # ---- 工具栏 ----
     def _on_reload(self):
