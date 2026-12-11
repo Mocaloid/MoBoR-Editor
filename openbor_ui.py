@@ -190,7 +190,8 @@ from bor_view import (CmdField, ColorSwatch, FRAME_INDEX_ARGS, NumEdit,
                       _text_width, _to_int, blocked, refresh_begin,
                       refresh_end)
 from bor_data import (ERR, HEADER_CMDS, HEADER_MULTI_CMDS, WARN, Anim,
-                     EntityDoc, Line, ModelsTxt, anim_is_slam, bor_dm,
+                     EntityDoc, Line, ModelsTxt, anim_is_slam,
+                     anim_slam_calls, bor_dm,
                      canon_line, deep_validate, dm_sub_cmd, is_script_end,
                      is_script_start, resolve_frame_path, script_line_flags,
                      split_comment, validate_entity)
@@ -386,6 +387,11 @@ class OpenBorPanel(QWidget):
         self._seal_timer.timeout.connect(self._undo_seal)
         self._txt_original = ""
         self._txt_line = -1          # 上次同步时光标所在行（换行才算改完一行）
+        # 文本模式的列表重建防抖：停止输入一小段后再重扫，避免每个按键都 O(N)
+        self._txt_scan_timer = QTimer(self)
+        self._txt_scan_timer.setSingleShot(True)
+        self._txt_scan_timer.setInterval(250)
+        self._txt_scan_timer.timeout.connect(self._refresh_text_lists)
         self._play_mode = None
         self._play_start = None       # 空格播放的起始帧（播完自动回位）
         self.play_timer = QTimer(self)
@@ -1919,13 +1925,9 @@ class OpenBorPanel(QWidget):
             return
         self._txt_original = self.doc.to_text()
         self.txt_edit.blockSignals(True)
-        # 长实体：大段换文本走分块重高亮，避免一次 setPlainText 卡住
-        hl = getattr(self, "highlighter", None)
-        if hl is not None:
-            hl.set_text_bulk(self._txt_original)
-        else:
-            self.txt_edit.setPlainText(self._txt_original)
+        self.txt_edit.setPlainText(self._txt_original)
         self.txt_edit.blockSignals(False)
+        self.txt_edit.document().setModified(False)
         # setPlainText 会把光标带回开头，这里同步一下，免得误判成“换行了”
         self._txt_line = self.txt_edit.textCursor().blockNumber()
 
@@ -2163,6 +2165,7 @@ class OpenBorPanel(QWidget):
         self.txt_edit.blockSignals(True)
         self.txt_edit.setPlainText(txt)
         self.txt_edit.blockSignals(False)
+        self.txt_edit.document().setModified(False)
         self._txt_line = self.txt_edit.textCursor().blockNumber()
         self.dirty = False
         self.lbl_txt_dirty.setText("")
@@ -2217,13 +2220,9 @@ class OpenBorPanel(QWidget):
             return
         marks = self._diff_marks(old, new)
         self.txt_edit.blockSignals(True)
-        # 长实体：对照模式每次改动都整段换文本，走分块重高亮，别同步卡住
-        hl = getattr(self, "highlighter", None)
-        if hl is not None:
-            hl.set_text_bulk(new)
-        else:
-            self.txt_edit.setPlainText(new)
+        self.txt_edit.setPlainText(new)
         self.txt_edit.blockSignals(False)
+        self.txt_edit.document().setModified(False)
         self._txt_line = self.txt_edit.textCursor().blockNumber()
         # 程序替它换了文本，就得同时把“已存盘基准”挪过来。
         # 不挪的话 _txt_modified() 会一直为真，于是什么都没改也弹“未保存”。
@@ -2537,7 +2536,8 @@ class OpenBorPanel(QWidget):
         self._sync_compare()
 
     def _txt_modified(self):
-        return self.txt_edit.toPlainText() != self._txt_original
+        # 用 QTextDocument 自带脏标记（O(1)），不再每个按键 toPlainText() 全文比对
+        return self.txt_edit.document().isModified()
 
     def close_text(self):
         if not self._text_mode:
@@ -2560,6 +2560,7 @@ class OpenBorPanel(QWidget):
             QMessageBox.warning(self, "保存失败", str(ex))
             return False
         self._txt_original = self.txt_edit.toPlainText()
+        self.txt_edit.document().setModified(False)
         self.lbl_txt_dirty.setText("")
         try:
             self.doc.load(self.doc.path)     # 先按存盘后的文件重建文档
@@ -4288,6 +4289,8 @@ class OpenBorPanel(QWidget):
 
     def _refresh_text_lists(self):
         """文本模式：动画列表 / Header 列表直接由编辑器文本生成。"""
+        if not self._text_mode:
+            return          # 防抖定时器可能在切走后才触发，挡掉
         anims, headers = self._text_scan()
         self.anim_list.blockSignals(True)
         self.anim_list.clear()
@@ -4805,7 +4808,8 @@ class OpenBorPanel(QWidget):
         if not self._text_mode:
             return
         self.lbl_txt_dirty.setText("● 未保存" if self._txt_modified() else "")
-        self._refresh_text_lists()
+        # 列表重建 O(N)：防抖，停止输入 250ms 后才重扫一次
+        self._txt_scan_timer.start()
 
     def set_frame_idx(self, i):
         self.frame_idx = i
@@ -4849,11 +4853,32 @@ class OpenBorPanel(QWidget):
         self._sync_compare()
 
     # ---------------- 低层编辑 ----------------
+    _NUMERIC_PROPS = {"delay", "offset", "bbox"}
+
+    @staticmethod
+    def _same_eff(eff, args):
+        """生效值（含继承）与新参数数值上是否一致（忽略尾随 0 补齐）。"""
+        try:
+            a = [float(x) for x in (eff or ["0"])]
+            b = [float(x) for x in (args or ["0"])]
+        except (ValueError, TypeError):
+            return False
+        n = max(len(a), len(b))
+        a += [0.0] * (n - len(a))
+        b += [0.0] * (n - len(b))
+        return all(abs(x - y) < 1e-9 for x, y in zip(a, b))
+
     def _set_frame_prop(self, cmdname, args):
         a = self.current_anim()
         fr = self.current_frame_info()
         if a is None or fr is None or not self._guard_edit(silent=True):
             return False
+        # 数值型字段：和当前“生效值”比（含继承），没变就不落文本
+        if cmdname in self._NUMERIC_PROPS:
+            eff = fr.get(cmdname)
+            if (eff is None or isinstance(eff, list)) \
+                    and self._same_eff(eff, args):
+                return True
         fi = fr["line_idx"]
         prev = -1
         for i in range(fi - 1, -1, -1):
@@ -4862,6 +4887,8 @@ class OpenBorPanel(QWidget):
                 break
         for i in range(fi - 1, prev, -1):
             if a.lines[i].cmd() == cmdname:
+                if a.lines[i].args() == list(args):
+                    return True          # 值和之前完全一样，不动
                 # in_anim=True：按“一键优化”的规范重排制表符与空格
                 a.lines[i].set_args(cmdname, args, in_anim=True)
                 self._mark_dirty()
@@ -4895,6 +4922,8 @@ class OpenBorPanel(QWidget):
         if ln is not None:
             if args is None:
                 del a.lines[idx]
+            elif ln.args() == list(args):
+                return                    # 值和之前完全一样，不动
             else:
                 ln.set_args(cmd, args, in_anim=True)
         elif args is not None:
@@ -4978,6 +5007,11 @@ class OpenBorPanel(QWidget):
         fr = self.current_frame_info()
         if a is None or fr is None or not self._guard_edit(silent=True):
             return False
+        # 和当前“生效值”（含继承）比：命令+参数都没变就不落文本
+        eff = fr.get("attack")
+        if eff is not None and eff[0] == cmd.lower() \
+                and self._same_eff(eff[1], args):
+            return True
         fi = fr["line_idx"]
         prev = -1
         for i in range(fi - 1, -1, -1):
@@ -4988,6 +5022,9 @@ class OpenBorPanel(QWidget):
                 if a.lines[i].cmd().startswith("attack")
                 or a.lines[i].cmd() in SPECIAL_ATTACK_TYPES]
         if hits:
+            if len(hits) == 1 and a.lines[hits[0]].cmd() == cmd.lower() \
+                    and a.lines[hits[0]].args() == list(args):
+                return True            # 值和之前完全一样，不动
             # 第一行改写成新命令，其余同族的删掉
             a.lines[hits[0]].set_args(cmd, args, in_anim=True)
             for i in hits[1:]:
