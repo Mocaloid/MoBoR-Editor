@@ -35,7 +35,7 @@ from sprite_ui import (CanvasPanel, CanvasWidget, PaletteGrid, ProjectPanel,
 
 MAGIC = b"FGP1"
 EXT = ".fgp"
-APP_TITLE = "Mo改OpenBOR编辑器（OpenBoR MoDefiner）v1.2"
+APP_TITLE = "Mo改OpenBOR编辑器（OpenBoR MoDefiner）v1.2.2"
 
 # 界面西文字体：Windows 中文环境的缺省字体是宋体系，英文和数字也拿它画，
 # 笔画糊成一团。这里把**缺省字体**换成 Times New Roman —— 中文字符它里
@@ -860,7 +860,8 @@ class MainWindow(QMainWindow):
             return
         if self._bor_active():
             p = self.openbor_panel
-            if p._mode == p.MODE_TEXT:
+            # 焦点在文本编辑框（含对照模式）时用编辑器自带撤销；否则走动画编辑器撤销
+            if p._mode == p.MODE_TEXT or p.txt_edit.hasFocus():
                 p.txt_edit.undo()
             else:
                 p.undo_edit()
@@ -883,7 +884,7 @@ class MainWindow(QMainWindow):
             return
         if self._bor_active():
             p = self.openbor_panel
-            if p._mode == p.MODE_TEXT:
+            if p._mode == p.MODE_TEXT or p.txt_edit.hasFocus():
                 p.txt_edit.redo()
             else:
                 p.redo_edit()
@@ -1472,7 +1473,8 @@ class MainWindow(QMainWindow):
 
     def import_palette(self):
         path, _ = QFileDialog.getOpenFileName(
-            self, "导入配色", "", "配色文件 (*.pal);;所有文件 (*)")
+            self, "导入色表", "",
+            "配色文件 (*.pal *.act);;JASC-PAL (*.pal);;ACT 色表 (*.act);;所有文件 (*)")
         if not path:
             return
         try:
