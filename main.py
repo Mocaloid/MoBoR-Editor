@@ -17,25 +17,25 @@ from PyQt5.QtGui import (QColor, QCursor, QFont, QFontInfo, QIcon,
                          QKeySequence)
 from PyQt5.QtWidgets import (QAbstractButton, QAbstractSlider, QAbstractSpinBox,
                              QApplication, QColorDialog, QDialog, QFileDialog,
-                             QHBoxLayout, QInputDialog, QLineEdit, QMainWindow,
-                             QMenu, QMessageBox, QProgressDialog, QPushButton,
-                             QShortcut, QSplitter, QTabWidget, QTreeView,
-                             QVBoxLayout, QWidget)
+                             QHBoxLayout, QInputDialog, QLabel, QLineEdit,
+                             QMainWindow, QMenu, QMessageBox, QProgressDialog,
+                             QPushButton, QShortcut, QSlider, QSplitter,
+                             QTabWidget, QTreeView, QVBoxLayout, QWidget)
 
 try:                                  # QtWebEngine 必须在 QApplication 之前导入
     import manual_viewer
 except Exception:                     # pragma: no cover
     manual_viewer = None
 
-from core import ImageCache, TempStore, UndoManager, iu
-from core import FrameData, Palette, Project, Track
+from core import ImageCache, iu
+from sprite_ui import FrameData, Palette, Project, TempStore, Track, UndoManager
 import bor_view as bv
 from sprite_ui import (CanvasPanel, CanvasWidget, PaletteGrid, ProjectPanel,
                        ToolPanel, TimelinePanel, TimelineWidget)
 
 MAGIC = b"FGP1"
 EXT = ".fgp"
-APP_TITLE = "Mo改OpenBOR编辑器（OpenBoR MoDefiner）v1.2.2"
+APP_TITLE = "Mo改OpenBOR编辑器（MoBoR Editor）v1.2.3"
 
 # 界面西文字体：Windows 中文环境的缺省字体是宋体系，英文和数字也拿它画，
 # 笔画糊成一团。这里把**缺省字体**换成 Times New Roman —— 中文字符它里
@@ -367,11 +367,10 @@ class MainWindow(QMainWindow):
         self.level_panel.bor = self.openbor_panel
         self.tabs.addTab(self.level_panel, "关卡编辑")
 
-        # ---- 标签页 3：HUD 设置（血条 / 名称 / 头像 / 计时器等呈现） ----
-        from hud_ui import HudPanel
-        self.hud_panel = HudPanel(self)
-        self.hud_panel.bor = self.openbor_panel
-        self.tabs.addTab(self.hud_panel, "HUD设置")
+        # ---- 标签页 3：音乐/场景编辑 ----
+        from music_scene_ui import MusicScenePanel
+        self.music_scene_panel = MusicScenePanel(self)
+        self.tabs.addTab(self.music_scene_panel, "音乐/场景编辑")
 
         # ---- 标签页 4：索引图编辑 ----
         tab1 = QWidget()
@@ -474,7 +473,52 @@ class MainWindow(QMainWindow):
         b.clicked.connect(lambda: manual_viewer.show_manual(self))
         self.btn_manual = b
         self.statusBar().addPermanentWidget(b)
+        # 设置按钮（齿轮图标）
+        g = QPushButton()
+        g.setObjectName("gearBtn")
+        g.setToolTip("设置（音量）")
+        g.setFixedSize(26, 26)
+        g.setCursor(Qt.PointingHandCursor)
+        g.setIcon(QIcon(os.path.join("ico", "icons8-gear.png")))
+        g.setIconSize(g.size())
+        g.setStyleSheet(
+            "QPushButton#gearBtn{background:#5a6472;border:1px solid #5a6472;"
+            "border-radius:13px;padding:0px;}"
+            "QPushButton#gearBtn:hover{background:#68727f;}"
+            "QPushButton#gearBtn:pressed{background:#4c5561;}")
+        g.clicked.connect(self._open_settings)
+        self.btn_settings = g
+        self.statusBar().addPermanentWidget(g)
         self.update_title()
+
+    def _open_settings(self):
+        """设置框：目前只有全局音量一项。"""
+        from openbor_ui import get_volume, set_volume
+        dlg = QDialog(self)
+        dlg.setWindowTitle("设置")
+        dlg.resize(340, 120)
+        lay = QVBoxLayout(dlg)
+        row = QHBoxLayout()
+        row.addWidget(QLabel("音量"))
+        sld = QSlider(Qt.Horizontal)
+        sld.setRange(0, 100)
+        sld.setValue(int(round(get_volume() * 100)))
+        row.addWidget(sld, 1)
+        lbl = QLabel(f"{sld.value()}%")
+        lbl.setFixedWidth(44)
+        row.addWidget(lbl)
+        lay.addLayout(row)
+        lay.addWidget(QLabel("影响本软件所有音频播放（帧音效、试听等）。"))
+        dlg.setStyleSheet(
+            "QDialog{background:#2b2f36;color:#e6eaf2;}"
+            "QLabel{color:#c8cdd6;}"
+            "QSlider::groove:horizontal{height:6px;background:#3a4049;"
+            "border-radius:3px;}"
+            "QSlider::handle:horizontal{width:14px;margin:-4px 0;"
+            "background:#7a9ec9;border-radius:7px;}")
+        sld.valueChanged.connect(
+            lambda v: (lbl.setText(f"{v}%"), set_volume(v / 100.0)))
+        dlg.exec_()
 
     # ---- 启动游戏（全局：任何标签页都能用） ----
     def _game_data_dir(self):
@@ -803,7 +847,6 @@ class MainWindow(QMainWindow):
         w = self.tabs.widget(i)
         lp = getattr(self, "level_panel", None)
         op = getattr(self, "openbor_panel", None)
-        hp = getattr(self, "hud_panel", None)
         if lp is not None and w is lp:
             try:
                 lp.auto_sync()          # 还没载入过：直接跟动画页的目录
@@ -813,14 +856,16 @@ class MainWindow(QMainWindow):
                 lp.lazy_follow_bor()    # 动画页换了 data 目录：静默重载
             except Exception:
                 pass
-        elif hp is not None and w is hp:
-            try:
-                hp.auto_sync()          # 跟着 data 目录载入 levels.txt / lifebar.txt
-            except Exception:
-                pass
         elif op is not None and w is op:
             try:
                 self._lazy_follow_levels()
+            except Exception:
+                pass
+        msp = getattr(self, "music_scene_panel", None)
+        if msp is not None and w is msp:
+            try:
+                msp.refresh_music()     # 切到音乐/场景页：按当前 data 刷新
+                msp.refresh_scenes()
             except Exception:
                 pass
 
@@ -849,20 +894,19 @@ class MainWindow(QMainWindow):
         return self.tabs.currentWidget() is self.openbor_panel
 
     def undo(self):
-        """Ctrl+Z：按当前标签页分发（文本编辑模式让位给编辑器自带撤销）。"""
+        """Ctrl+Z：按当前标签页分发。"""
         lp = getattr(self, "level_panel", None)
         if lp is not None and self.tabs.currentWidget() is lp:
             lp.undo()
             return
-        hp = getattr(self, "hud_panel", None)
-        if hp is not None and self.tabs.currentWidget() is hp:
-            hp.undo()
-            return
         if self._bor_active():
             p = self.openbor_panel
-            # 焦点在文本编辑框（含对照模式）时用编辑器自带撤销；否则走动画编辑器撤销
-            if p._mode == p.MODE_TEXT or p.txt_edit.hasFocus():
-                p.txt_edit.undo()
+            fw = QApplication.focusWidget()
+            in_txt = p._mode == p.MODE_TEXT or (
+                fw is not None
+                and (fw is p.txt_edit or p.txt_edit.isAncestorOf(fw)))
+            if in_txt:
+                p.undo_text()
             else:
                 p.undo_edit()
             return
@@ -878,14 +922,14 @@ class MainWindow(QMainWindow):
         if lp is not None and self.tabs.currentWidget() is lp:
             lp.redo()
             return
-        hp = getattr(self, "hud_panel", None)
-        if hp is not None and self.tabs.currentWidget() is hp:
-            hp.redo()
-            return
         if self._bor_active():
             p = self.openbor_panel
-            if p._mode == p.MODE_TEXT or p.txt_edit.hasFocus():
-                p.txt_edit.redo()
+            fw = QApplication.focusWidget()
+            in_txt = p._mode == p.MODE_TEXT or (
+                fw is not None
+                and (fw is p.txt_edit or p.txt_edit.isAncestorOf(fw)))
+            if in_txt:
+                p.redo_text()
             else:
                 p.redo_edit()
             return
@@ -983,15 +1027,13 @@ class MainWindow(QMainWindow):
 
         OpenBOR 动画页 → 存角色 TXT；关卡页 → 存**当前这一关的 TXT**
         （不是工程文件；关卡顺序表 levels.txt 走面板上的「保存列表」）；
-        界面设置页 → 存 levels.txt / lifebar.txt 的界面字段；索引图页 → 存工程。
+        索引图页 → 存工程。
         """
         cur = self.tabs.currentWidget()
         if cur is self.openbor_panel:
             self.openbor_panel.save_hotkey()
         elif cur is self.level_panel:
             self.level_panel.save_hotkey()
-        elif cur is getattr(self, "hud_panel", None):
-            self.hud_panel.save_hotkey()
         else:
             self.save_project()
 
