@@ -8,6 +8,13 @@ Lauguage: Python3 PyQt
 Tool: WorkBuddy
 Chinese version only, temporally.
 
+# 更新信息 2026.12.11
+版本 v1.2.2
+解决问题：
+1. 性能优化（文本编辑卡顿修复）
+2. 修复关卡列表拖动重排失效的问题
+3. 修复若干BUG
+
 
 # 快捷键速查
 
