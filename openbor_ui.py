@@ -13,13 +13,14 @@
 """
 import difflib
 import hashlib
+import gzip
 import json
 import os
 import re
 import time
 from html import escape as _esc
 
-from PyQt5.QtCore import QEvent, QRect, QSize, Qt, QTimer, QUrl
+from PyQt5.QtCore import QEvent, QProcess, QRect, QSize, Qt, QTimer, QUrl
 from PyQt5.QtGui import (QBrush, QColor, QFont, QFontInfo, QFontMetrics,
                          QKeySequence, QPalette, QTextCursor, QTextDocument)
 from PyQt5.QtWidgets import (QApplication, QButtonGroup, QCheckBox,
@@ -53,7 +54,24 @@ from core import (ERR_BG, ERR_FG, FLASH_ADD, FLASH_DEL, FLASH_MOD,
                   MODE_BTN_QSS, MORE_BTN_QSS, QSS,
                   WARN_BG, WARN_FG, YELLOW_BG)
 from bor_view import (BorHighlighter, BorTextEdit, SETTINGS_PATH,
+                      _load_settings, _save_settings,
                       format_bor_text, res_icon, SPECIAL_ATTACK_TYPES)
+
+
+def get_volume():
+    """全局音量（0.0~1.0），所有音频播放场合共用。"""
+    st = _load_settings()
+    try:
+        return max(0.0, min(1.0, float(st.get("volume", SOUND_VOLUME))))
+    except (ValueError, TypeError):
+        return SOUND_VOLUME
+
+
+def set_volume(v):
+    """写全局音量设置。"""
+    st = _load_settings()
+    st["volume"] = round(max(0.0, min(1.0, float(v))), 2)
+    _save_settings(st)
 
 # 带图标的按钮：只显示图标，不要文字、不要边框（样式里要把 hover/pressed
 # 写全——一旦自定义 stylesheet，全局 QSS 的伪状态就不再生效）
@@ -124,7 +142,7 @@ def _warn_bad_label(label):
 
 # data 目录扫描缓存：统一放在设置文件旁边的 bor_scan_cache/；
 # 默认只保留最近 8 个 data 目录（可在 spriter_settings.json 里改 scan_cache_keep）
-SCAN_CACHE_VERSION = 1
+SCAN_CACHE_VERSION = 2
 SCAN_CACHE_KEEP = 8
 # 明确用绝对路径定位：以设置文件所在目录（源码模式=源码目录，打包后=exe 旁）为准，
 # 不依赖进程当前工作目录，避免从别处启动时找不到缓存目录。
@@ -195,6 +213,7 @@ from bor_data import (ERR, HEADER_CMDS, HEADER_MULTI_CMDS, WARN, Anim,
                      canon_line, deep_validate, dm_sub_cmd, is_script_end,
                      is_script_start, resolve_frame_path, script_line_flags,
                      split_comment, validate_entity)
+from bor_data import MODELS_HEADER_FIELDS
 
 # 特殊攻击类型（替代 attack{#} 的独立命令）
 # ------------------------------------------------------------------
@@ -220,6 +239,152 @@ def _sev_html(sev, msg):
         return ('<div style="color:#ff0000;font-weight:bold">❌ %s</div>'
                 % _esc(msg))
     return '<div style="color:#c07a1a">⚠️ %s</div>' % _esc(msg)
+
+
+class ModelsHeaderDialog(QDialog):
+    """游戏全局设置：查看 / 修改 models.txt 的 Header 字段。
+
+    列表只读当前 models.txt 里已有的 Header；「添加」从手册字段表里挑
+    尚未出现的字段。保存时按行改写 models.txt（load/know 行原样保留）。
+    """
+
+    def __init__(self, panel, models):
+        super().__init__(panel)
+        self.panel = panel
+        self.models = models
+        self.setWindowTitle("游戏全局设置（models.txt Header）")
+        self.resize(520, 420)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(10, 10, 10, 10)
+        root.addWidget(QLabel(
+            "models.txt 的全局设置字段。双击「值」可修改；"
+            "「添加」可选手册里未出现的字段。"))
+        self.tree = QTreeWidget()
+        self.tree.setColumnCount(3)
+        self.tree.setHeaderLabels(["字段", "值", "说明"])
+        self.tree.setColumnWidth(0, 170)
+        self.tree.setColumnWidth(1, 70)
+        self.tree.itemDoubleClicked.connect(self._edit_item)
+        root.addWidget(self.tree, 1)
+        row = QHBoxLayout()
+        b_add = QPushButton("＋ 添加")
+        b_add.clicked.connect(self._add_field)
+        b_del = QPushButton("✕ 删除")
+        b_del.clicked.connect(self._del_field)
+        b_save = QPushButton("保存")
+        b_save.setObjectName("primaryBtn")
+        b_save.clicked.connect(self._save)
+        b_close = QPushButton("关闭")
+        b_close.clicked.connect(self.accept)
+        for b in (b_add, b_del, b_save, b_close):
+            row.addWidget(b)
+        row.addStretch(1)
+        root.addLayout(row)
+        self._fill()
+
+    def _fill(self):
+        """把 models.txt 当前的 Header 字段填进表。"""
+        self.tree.clear()
+        for f, v in self.models.header:
+            spec, desc = MODELS_HEADER_FIELDS.get(f, ("?", ""))
+            it = QTreeWidgetItem([f, v, desc])
+            it.setData(0, Qt.UserRole, f)
+            it.setData(0, Qt.UserRole + 1, spec)
+            self.tree.addTopLevelItem(it)
+        if not self.models.header:
+            self.tree.addTopLevelItem(QTreeWidgetItem(
+                ["（当前 models.txt 没有全局设置字段）", "", ""]))
+
+    def _edit_item(self, it, col):
+        if it is None or col != 1:
+            return
+        f = it.data(0, Qt.UserRole)
+        if not f:
+            return
+        cur = it.text(1)
+        val, ok = QInputDialog.getText(self, "修改字段", f"{f} 的新值：",
+                                       text=cur)
+        if not ok:
+            return
+        it.setText(1, val.strip())
+
+    def _add_field(self):
+        present = {f for f, _v in self.models.header}
+        choices = [f for f in MODELS_HEADER_FIELDS if f not in present]
+        if not choices:
+            QMessageBox.information(self, "添加字段",
+                                    "手册里的字段都已经在 models.txt 里了。")
+            return
+        f, ok = QInputDialog.getItem(self, "添加字段", "选择要添加的字段：",
+                                     choices, 0, False)
+        if not ok or not f:
+            return
+        spec, desc = MODELS_HEADER_FIELDS.get(f, ("?", ""))
+        default = "0" if spec == "0/1" else "1"
+        it = QTreeWidgetItem([f, default, desc])
+        it.setData(0, Qt.UserRole, f)
+        it.setData(0, Qt.UserRole + 1, spec)
+        # 去掉占位行
+        for i in range(self.tree.topLevelItemCount()):
+            p = self.tree.topLevelItem(i)
+            if not p.data(0, Qt.UserRole):
+                self.tree.takeTopLevelItem(i)
+                break
+        self.tree.addTopLevelItem(it)
+
+    def _del_field(self):
+        it = self.tree.currentItem()
+        if it is None or not it.data(0, Qt.UserRole):
+            QMessageBox.information(self, "删除字段", "先选中一个字段。")
+            return
+        self.tree.takeTopLevelItem(self.tree.indexOfTopLevelItem(it))
+
+    def _save(self):
+        fields = []
+        for i in range(self.tree.topLevelItemCount()):
+            it = self.tree.topLevelItem(i)
+            f = it.data(0, Qt.UserRole)
+            if not f:
+                continue
+            fields.append((f, it.text(1).strip()))
+        try:
+            with open(self.models.path, "r", encoding="utf-8",
+                      errors="replace") as fp:
+                raw = fp.read()
+        except OSError as ex:
+            QMessageBox.warning(self, "保存失败", str(ex))
+            return
+        keep = [f for f, _v in fields]
+        lines = raw.splitlines(keepends=True)
+        out = []
+        for ln in lines:
+            code, _c = split_comment(ln)
+            t = code.split()
+            if t and t[0].lower() in MODELS_HEADER_FIELDS:
+                continue              # 旧 Header 行全部去掉，下面统一重写
+            out.append(ln)
+        # 把新 Header 插到第一条 load/know 之前（或文件末尾）
+        new_lines = ["%s\t%s\n" % (f, v) for f, v in fields]
+        at = len(out)
+        for i, ln in enumerate(out):
+            t = ln.split()
+            if t and t[0].lower() in ("load", "know"):
+                at = i
+                break
+        out[at:at] = new_lines
+        try:
+            with open(self.models.path, "w", encoding="utf-8",
+                      newline="") as fp:
+                fp.write("".join(out))
+        except OSError as ex:
+            QMessageBox.warning(self, "保存失败", str(ex))
+            return
+        # 同步内存里的 models 对象
+        self.models.header = list(fields)
+        self.panel._kind_cache = None
+        self._fill()
+        QMessageBox.information(self, "游戏全局设置", "已保存到 models.txt。")
+
 
 
 class EntItemDelegate(QStyledItemDelegate):
@@ -392,6 +557,11 @@ class OpenBorPanel(QWidget):
         self._txt_scan_timer.setSingleShot(True)
         self._txt_scan_timer.setInterval(250)
         self._txt_scan_timer.timeout.connect(self._refresh_text_lists)
+        # 统一撤销栈：文本改动防抖后同步回文档，产生同一条撤销记录
+        self._txt_sync_timer = QTimer(self)
+        self._txt_sync_timer.setSingleShot(True)
+        self._txt_sync_timer.setInterval(400)
+        self._txt_sync_timer.timeout.connect(self._sync_text_to_doc)
         self._play_mode = None
         self._play_start = None       # 空格播放的起始帧（播完自动回位）
         self.play_timer = QTimer(self)
@@ -502,11 +672,15 @@ class OpenBorPanel(QWidget):
         lv = QVBoxLayout(left)
         lv.setContentsMargins(0, 0, 6, 0)
         lv.setSpacing(6)
-        btn = QPushButton("导入data")
+        btn = QPushButton("导入data/pak")
         btn.setObjectName("primaryBtn")
-        btn.setToolTip("选择含 models.txt 的 DATA 目录")
-        btn.clicked.connect(lambda: self.import_folder())
+        btn.setToolTip("选择含 models.txt 的 DATA 目录，或一个 .pak 打包文件（自动解包）")
+        btn.clicked.connect(self._import_data_or_pak)
         lv.addWidget(btn)
+        btn_gset = QPushButton("游戏全局设置")
+        btn_gset.setToolTip("查看 / 修改 models.txt 的 Header 全局设置字段")
+        btn_gset.clicked.connect(self.open_global_settings)
+        lv.addWidget(btn_gset)
         self.progress = QProgressBar()
         self.progress.setVisible(False)
         self.progress.setFixedHeight(8)
@@ -789,6 +963,8 @@ class OpenBorPanel(QWidget):
         tv.setContentsMargins(0, 0, 0, 0)
         tv.setSpacing(6)
         self.txt_edit = BorTextEdit()
+        # 撤销走统一的文档撤销栈（undo_edit），禁用 QTextEdit 自带的另一套
+        self.txt_edit.setUndoRedoEnabled(False)
         # #158：动画编辑页的文本区显示行号（纯文本 / 对照模式共用本实例）
         self.txt_edit.set_line_numbers(True)
         f = QFont("Consolas")
@@ -1690,12 +1866,13 @@ class OpenBorPanel(QWidget):
         之前 QSound.play 是首位且满音量，用户反馈播放动画时音效太吵。
         """
         is_wav = path.lower().endswith(".wav")
+        vol = get_volume()
         if QSoundEffect is not None and is_wav:
             try:
                 if getattr(self, "_sfx", None) is None:
                     self._sfx = QSoundEffect(self)
                 self._sfx.setSource(QUrl.fromLocalFile(path))
-                self._sfx.setVolume(SOUND_VOLUME)
+                self._sfx.setVolume(vol)
                 self._sfx.play()
                 return True
             except Exception:
@@ -1704,7 +1881,7 @@ class OpenBorPanel(QWidget):
             try:
                 if getattr(self, "_player", None) is None:
                     self._player = QMediaPlayer(self)
-                self._player.setVolume(int(SOUND_VOLUME * 100))
+                self._player.setVolume(int(vol * 100))
                 self._player.setMedia(QMediaContent(QUrl.fromLocalFile(path)))
                 self._player.play()
                 return True
@@ -2343,11 +2520,12 @@ class OpenBorPanel(QWidget):
                 pass
         QTimer.singleShot(700, back)
 
-    def _sync_text_to_doc(self):
+    def _sync_text_to_doc(self, touch=True):
         """把编辑器里的文本倒回文档：txt 才是最终依据，界面只是辅助。
 
         anim / frame / Header 字段有增删时，时间轴、动画列表、Header 列表
         一并重建，并给变动处闪一下。
+        touch=False：撤销/重做后的同步，不产生新的撤销记录。
         """
         if self.doc is None:
             return False
@@ -2377,7 +2555,7 @@ class OpenBorPanel(QWidget):
             self._refresh_all()          # 动画列表 / Header 列表重建
         else:
             self._refresh_frame_ui()
-        self._undo_touch()               # 文本改动同样要能 Ctrl+Z 撤回
+        self._undo_touch() if touch else None   # 文本改动同样要能 Ctrl+Z 撤回
         self.lbl_dirty.setText("● 未保存" if self.dirty else "")
         # ---- 结构变了：对应列表闪一下 ----
         if ch_anim and self.anim_idx is not None:
@@ -2454,12 +2632,14 @@ class OpenBorPanel(QWidget):
         self._undo_base = self._undo.current
 
     def _undo_available(self):
-        return (not self._text_mode and not self._editing_locked
-                and self.doc is not None)
+        return (not self._editing_locked and self.doc is not None)
 
     def undo_edit(self):
         if not self._undo_available():
             return
+        # 文本/对照模式：先把刚敲下、还没同步的文本并进文档，再撤销
+        if self._mode != self.MODE_ANIM and self._txt_modified():
+            self._sync_text_to_doc()
         self._undo_seal()
         st = self._undo.undo()
         if st is None:
@@ -2478,6 +2658,15 @@ class OpenBorPanel(QWidget):
         self._undo_pre = None
         self._undo_base = st
         self._apply_state(st)
+
+    def undo_text(self):
+        """焦点在文本编辑框时的撤销：走同一个文档撤销栈（不再用
+        QTextEdit 自带的另一套栈）。"""
+        self.undo_edit()
+
+    def redo_text(self):
+        """焦点在文本编辑框时的重做（同 undo_text）。"""
+        self.redo_edit()
 
     def _anim_index_by_name(self, name):
         """回溯时定位动画：找不到就退回第一个。"""
@@ -2534,6 +2723,8 @@ class OpenBorPanel(QWidget):
         # 撤回 / 重做改的是文档，右侧文本必须跟着走：
         # 少了这一步就会出现“框已经没了，文本里还写着 attack”的不同步假象。
         self._sync_compare()
+        if self._text_mode:
+            self._load_text_into_editor()
 
     def _txt_modified(self):
         # 用 QTextDocument 自带脏标记（O(1)），不再每个按键 toPlainText() 全文比对
@@ -2721,8 +2912,13 @@ class OpenBorPanel(QWidget):
             return None
         path = _scan_cache_path(self.data_dir)
         try:
-            with open(path, "r", encoding="utf-8") as fp:
-                d = json.load(fp)
+            with open(path, "rb") as fp:
+                raw = fp.read()
+            # v2 起缓存是 gzip 压缩的；老版本是明文 json，做个兼容
+            try:
+                d = json.loads(gzip.decompress(raw).decode("utf-8"))
+            except Exception:
+                d = json.loads(raw.decode("utf-8"))
             if d.get("version") != SCAN_CACHE_VERSION \
                     or _norm_path(d.get("data_dir")) != _norm_path(self.data_dir) \
                     or d.get("signature") != sig:
@@ -2734,22 +2930,37 @@ class OpenBorPanel(QWidget):
             return None
 
     def _write_scan_cache(self):
-        """把当前实体列表、检错结果、sub 关系、动画 A/f/S 标记落盘。"""
+        """把当前实体列表、检错结果、sub 关系、动画 A/f/S 标记落盘。
+
+        v2 压缩：不再存绝对路径（rel + data_dir 反算）、报错消息进
+        共享消息池按序号引用、整包 gzip 压缩。
+        """
         if not self.data_dir or self.models is None:
             return
         sig = self._scan_signature()
         if sig is None:
             return
         entries = []
+        msg_table = []
+        msg_idx = {}
         for i, (name, path, issues) in enumerate(self.entities):
             # #171：对齐后 entities 与 models.entities 不再保证下标一一对应
             # （失效条目会被剔除），rel 直接按路径反算，别再按下标取。
             rel = (self._ent_rel(path) or "") if path else ""
             meta = self._scan_meta.get(_norm_path(path), {}) if path else {}
+            rows = []
+            for s, m, k in (issues or []):
+                key = str(m)
+                j = msg_idx.get(key)
+                if j is None:
+                    j = len(msg_table)
+                    msg_idx[key] = j
+                    msg_table.append(key)
+                rows.append([s, j, list(k) if isinstance(k, tuple) else k])
             entries.append({
-                "name": name, "rel": rel, "path": path,
+                "name": name, "rel": rel,
                 "type": self._ent_type.get(i, ""),
-                "issues": _json_issues(issues),
+                "issues": rows,
                 "loads": list(meta.get("loads", [])),
                 "marks": list(meta.get("marks", [])),
             })
@@ -2764,13 +2975,16 @@ class OpenBorPanel(QWidget):
             "deep": bool(getattr(self, "_deep_done", False)),
             "entities": entries,
             "sub_loaders": {k: list(v) for k, v in self._sub_loaders.items()},
+            "msg_table": msg_table,
         }
         try:
             os.makedirs(SCAN_CACHE_DIR, exist_ok=True)
             path = _scan_cache_path(self.data_dir)
             tmp = path + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as fp:
-                json.dump(d, fp, ensure_ascii=False, separators=(",", ":"))
+            with open(tmp, "wb") as fp:
+                fp.write(gzip.compress(
+                    json.dumps(d, ensure_ascii=False,
+                               separators=(",", ":")).encode("utf-8"), 6))
             os.replace(tmp, path)
             self._prune_scan_cache()
         except Exception:
@@ -2785,10 +2999,20 @@ class OpenBorPanel(QWidget):
             str(k).lower(): [str(x) for x in v]
             for k, v in (cache.get("sub_loaders") or {}).items()}
         self._sub_names = set(self._sub_loaders)
+        msg_table = cache.get("msg_table") or []
         for i, e in enumerate(cache.get("entities") or []):
             name = e.get("name") or ""
+            # v2：不再存绝对路径，按 rel + root_dirs 反算
             path = e.get("path")
-            issues = _json_issues_back(e.get("issues"))
+            if not path:
+                rel = e.get("rel") or ""
+                p = self._resolve_model_path(rel)
+                path = p if p else os.path.join(self.data_dir, rel)
+            rows = e.get("issues") or []
+            issues = [(s, (msg_table[m] if isinstance(m, int)
+                           and 0 <= m < len(msg_table) else str(m)),
+                       tuple(k) if isinstance(k, list) else k)
+                      for s, m, k in rows]
             self.entities.append((name, path, issues))
             if path and self._deep_done:
                 # #163：缓存里存的是上次深度检错的结果，恢复成快照，
@@ -2859,6 +3083,114 @@ class OpenBorPanel(QWidget):
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
         if r == QMessageBox.Yes:
             self._abort_scan = True
+
+    # ---------------- 导入 data 目录 / .pak ----------------
+    def _borpak_exe(self):
+        """paxplode 的 borpak.exe（源码运行取 paxplode 目录，封装后取 exe 旁）。"""
+        from bor_view import res_path
+        p = res_path("paxplode", "borpak.exe")
+        if p and os.path.exists(p):
+            return p
+        local = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                             "paxplode", "borpak.exe")
+        return local if os.path.exists(local) else None
+
+    def _import_data_or_pak(self):
+        """「导入data/pak」入口：先问导入目录还是 .pak。"""
+        box = QMessageBox(self)
+        box.setWindowTitle("导入 data/pak")
+        box.setText("选择要导入的东西：")
+        b_dir = box.addButton("data 文件夹", QMessageBox.AcceptRole)
+        b_pak = box.addButton(".pak 文件（自动解包）", QMessageBox.AcceptRole)
+        box.addButton("取消", QMessageBox.RejectRole)
+        box.exec_()
+        if box.clickedButton() is b_dir:
+            self.import_folder()
+        elif box.clickedButton() is b_pak:
+            self._import_pak()
+
+    def _import_pak(self):
+        """选一个 .pak：问解包方式，跑 borpak.exe 解包，再导入生成的 data。"""
+        pak, _ = QFileDialog.getOpenFileName(
+            self, "选择 .pak 打包文件", getattr(self, "_last_dir", "") or "",
+            "OpenBOR 打包文件 (*.pak);;所有文件 (*)")
+        if not pak:
+            return
+        box = QMessageBox(self)
+        box.setWindowTitle("解包 .pak")
+        box.setText(f"把 {os.path.basename(pak)} 解包到哪里？")
+        b_here = box.addButton("解包到 pak 所在目录（原地生成 data）",
+                               QMessageBox.AcceptRole)
+        b_else = box.addButton("解包到指定位置…", QMessageBox.AcceptRole)
+        box.addButton("取消", QMessageBox.RejectRole)
+        box.exec_()
+        if box.clickedButton() is b_here:
+            target = os.path.dirname(os.path.abspath(pak))
+        elif box.clickedButton() is b_else:
+            target = QFileDialog.getExistingDirectory(
+                self, "选择解包目标目录（data 会生成在这里）")
+            if not target:
+                return
+        else:
+            return
+        exe = self._borpak_exe()
+        if exe is None:
+            QMessageBox.warning(self, "解包 .pak",
+                                "找不到 paxplode/borpak.exe。")
+            return
+        # 跑 borpak.exe -d <目录> <pak>（默认动作就是解包）
+        proc = QProcess(self)
+        proc.setProgram(exe)
+        proc.setArguments(["-d", target, pak])
+        dlg = QDialog(self)
+        dlg.setWindowTitle("解包 .pak")
+        dlg.resize(520, 340)
+        lay = QVBoxLayout(dlg)
+        bar = QProgressBar(dlg)
+        bar.setRange(0, 0)               # 不确定进度
+        lay.addWidget(bar)
+        from PyQt5.QtWidgets import QTextEdit as _QTE
+        log = _QTE(dlg)
+        log.setReadOnly(True)
+        lay.addWidget(log, 1)
+        btn_close = QPushButton("关闭")
+        btn_close.clicked.connect(dlg.accept)
+        lay.addWidget(btn_close)
+        state = {"done": False}
+
+        def on_out():
+            data = bytes(proc.readAllStandardOutput())
+            if data:
+                log.append(data.decode("utf-8", errors="replace").rstrip())
+
+        def on_err():
+            data = bytes(proc.readAllStandardError())
+            if data:
+                log.append(data.decode("utf-8", errors="replace").rstrip())
+
+        def on_done(rc, _status):
+            state["done"] = True
+            bar.setRange(0, 1)
+            bar.setValue(1)
+            log.append("—— 解包结束（退出码 %d）——" % rc)
+            data_dir = os.path.join(target, "data")
+            if rc == 0 and os.path.isdir(data_dir) \
+                    and os.path.exists(os.path.join(data_dir, "models.txt")):
+                btn_close.setText("关闭并导入 data")
+                btn_close.clicked.disconnect()
+                btn_close.clicked.connect(dlg.accept)
+                btn_close.clicked.connect(lambda: self.import_folder(data_dir))
+
+        proc.readyReadStandardOutput.connect(on_out)
+        proc.readyReadStandardError.connect(on_err)
+        proc.finished.connect(on_done)
+        proc.start()
+        dlg.exec_()
+        if not state["done"]:
+            try:
+                proc.kill()
+            except Exception:
+                pass
 
     def import_folder(self, folder=None, use_cache=True, ask_check=None,
                       force_quick=None):
@@ -3928,6 +4260,15 @@ class OpenBorPanel(QWidget):
             f"共 {len(self.entities)} 个实体（快速导入：仅重扫 models.txt，"
             "未重新检错）")
 
+    # ---------------- 游戏全局设置（models.txt Header） ----------------
+    def open_global_settings(self):
+        """「游戏全局设置」窗口：查看 / 修改 models.txt 的 Header 字段。"""
+        if self.models is None or not getattr(self.models, "path", ""):
+            QMessageBox.information(self, "游戏全局设置",
+                                    "还没导入 data 目录（没有 models.txt）。")
+            return
+        ModelsHeaderDialog(self, self.models).exec_()
+
     def _toggle_sort(self):
         self._sort_alpha = not self._sort_alpha
         self.btn_sort.setChecked(self._sort_alpha)
@@ -4805,11 +5146,13 @@ class OpenBorPanel(QWidget):
             self.txt_edit.flash_line(int(line), focus=not self._cmp_mode)
 
     def _on_txt_changed(self):
-        if not self._text_mode:
+        if self._mode == self.MODE_ANIM:
             return
         self.lbl_txt_dirty.setText("● 未保存" if self._txt_modified() else "")
         # 列表重建 O(N)：防抖，停止输入 250ms 后才重扫一次
         self._txt_scan_timer.start()
+        # 文本 / 对照模式：改动防抖后同步回文档（进同一个撤销栈）
+        self._txt_sync_timer.start()
 
     def set_frame_idx(self, i):
         self.frame_idx = i
@@ -4997,6 +5340,13 @@ class OpenBorPanel(QWidget):
             self.cmb_atk_special.setCurrentIndex(1)
         self._write_attack()
 
+    @staticmethod
+    def _all_zero(args):
+        try:
+            return all(abs(float(x)) < 1e-9 for x in (args or []))
+        except (ValueError, TypeError):
+            return False
+
     def _set_frame_attack(self, cmd, args):
         """写本帧的攻击框：整个 attack 家族**只保留一行**。
 
@@ -5007,10 +5357,15 @@ class OpenBorPanel(QWidget):
         fr = self.current_frame_info()
         if a is None or fr is None or not self._guard_edit(silent=True):
             return False
-        # 和当前“生效值”（含继承）比：命令+参数都没变就不落文本
+        # 和控件当前显示（=生效值，含继承）比：没变就不落文本
         eff = fr.get("attack")
-        if eff is not None and eff[0] == cmd.lower() \
-                and self._same_eff(eff[1], args):
+        new_zero = self._all_zero(args)
+        if eff is None:
+            if new_zero:
+                return True          # 本来就没有攻击框，全 0 等于没改
+        elif new_zero and self._all_zero(eff[1]):
+            return True              # 攻击框本来就等于“没有攻击”（全 0/attack 0）
+        elif eff[0] == cmd.lower() and self._same_eff(eff[1], args):
             return True
         fi = fr["line_idx"]
         prev = -1
