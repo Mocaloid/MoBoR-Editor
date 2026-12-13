@@ -1954,6 +1954,8 @@ class BorHighlighter(QSyntaxHighlighter):
         self.cm_fmt.setForeground(QColor(138, 143, 152))
         self.sc_fmt = QTextCharFormat()
         self.sc_fmt.setForeground(QColor(169, 108, 216))
+        self.str_fmt = QTextCharFormat()     # script 里的字符串：偏红的紫
+        self.str_fmt.setForeground(QColor(224, 90, 148))
         self._night = False
 
     def set_night(self, on):
@@ -1984,27 +1986,77 @@ class BorHighlighter(QSyntaxHighlighter):
         @script / @end_script 不要求独占一行，也不要求前面是空白。
         例如 ``}@end_script`` 的右花括号和结束标记属于脚本段，但其后的
         普通文本必须立刻恢复普通着色；同一行有多个标记时按顺序处理。
+        脚本段里成对的引号字符串用偏红紫色，支持跨行与 \\" \\' 转义。
+        状态：0=脚本外；1=脚本内；2/3=脚本内双/单引号字符串未闭合。
         """
         marks = script_marks(code)
+        in_script = state != 0
+        in_str = state if state in (2, 3) else 0
         if not marks:
-            if state == 1:
-                self.setFormat(0, len(text), self.sc_fmt)
-            return state
-        in_script = state == 1
+            if in_script:
+                ns = self._paint_range(code, 0, len(code), in_str)
+                if len(code) < len(text):
+                    self.setFormat(len(code), len(text) - len(code),
+                                   self.sc_fmt)
+                return ns or 1
+            return 0
         start = 0
         for kind, pos in marks:
             if kind == "start":
                 if not in_script:
                     in_script = True
+                    in_str = 0
                     start = pos
             elif in_script:
-                end = min(len(text), pos + len("@end_script"))
-                self.setFormat(start, end - start, self.sc_fmt)
+                end = min(len(code), pos + len("@end_script"))
+                self._paint_range(code, start, end, in_str)
                 in_script = False
+                in_str = 0           # 脚本结束，未闭合的字符串也随之结束
                 start = end
         if in_script:
-            self.setFormat(start, len(text) - start, self.sc_fmt)
-        return 1 if in_script else 0
+            ns = self._paint_range(code, start, len(code), in_str)
+            return ns or 1
+        return 0
+
+    @staticmethod
+    def _escaped(text, j):
+        """第 j 个字符前的反斜杠个数为奇数 = 被转义（\\" 不结束字符串）。"""
+        n = 0
+        k = j - 1
+        while k >= 0 and text[k] == "\\":
+            n += 1
+            k -= 1
+        return n % 2 == 1
+
+    def _paint_range(self, text, s, e, in_str):
+        """给 [s,e) 段着色：字符串偏红紫、其余脚本紫；返回段末字符串状态。"""
+        i = s
+        while i < e:
+            if in_str:
+                q = '"' if in_str == 2 else "'"
+                j = text.find(q, i, e)
+                while j >= 0 and self._escaped(text, j):
+                    j = text.find(q, j + 1, e)
+                if j < 0:
+                    self.setFormat(i, e - i, self.str_fmt)
+                    return in_str
+                self.setFormat(i, j + 1 - i, self.str_fmt)
+                i = j + 1
+                in_str = 0
+            else:
+                jd = text.find('"', i, e)
+                js = text.find("'", i, e)
+                if jd < 0 and js < 0:
+                    self.setFormat(i, e - i, self.sc_fmt)
+                    return 0
+                if jd >= 0 and (js < 0 or jd < js):
+                    j, in_str = jd, 2
+                else:
+                    j, in_str = js, 3
+                self.setFormat(i, j - i, self.sc_fmt)
+                self.setFormat(j, 1, self.str_fmt)
+                i = j + 1
+        return in_str
 
     def highlightBlock(self, text):
         state = self.previousBlockState()
@@ -2023,7 +2075,14 @@ class BorHighlighter(QSyntaxHighlighter):
         if ci >= 0:
             self.setFormat(ci, len(text) - ci, self.cm_fmt)
         if stripped.startswith("@cmd"):
-            self.setFormat(0, len(text), self.sc_fmt)
+            # @cmd 整行是脚本：其中成对引号字符串用字符串色。
+            # @cmd 只影响本行——块状态必须归 0，否则下一行起全部被
+            # 当成脚本段继续染紫。
+            ns = self._paint_range(code, 0, len(code), 0)
+            if len(code) < len(text):
+                self.setFormat(len(code), len(text) - len(code), self.sc_fmt)
+            self.setCurrentBlockState(0)
+            return
         elif tok0:
             kind = self._classify(tok0[0])
             if kind is not None:
