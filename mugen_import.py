@@ -57,9 +57,10 @@ from collections import Counter, defaultdict
 
 from PIL import Image
 
-# 复用上轮做的「不占透明槽」量化；独立跑（脚本模式）时退回本地实现
+# 复用上轮做的「不占透明槽」量化（定义已移到 sprite_ui.py）；
+# 独立跑（脚本模式）时退回本地实现
 try:
-    from core import remap_to_palette as _core_remap
+    from sprite_ui import remap_to_palette as _core_remap
 except Exception:                                   # pragma: no cover
     _core_remap = None
 
