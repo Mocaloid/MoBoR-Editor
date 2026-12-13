@@ -1036,10 +1036,45 @@ class EntityDoc:
 
 
 # ---------------- models.txt ----------------
+# models.txt Header 字段（除 load/know 之外的全局设置），来自 OpenBOR 手册
+# 值说明：0/1 = 布尔；n = 数值
+MODELS_HEADER_FIELDS = {
+    "autoland": ("0/1", "按攻击键自动落地（跳跃时）"),
+    "nocost": ("0/1", "使用特殊技不消耗 MP"),
+    "nolost": ("0/1", "死亡不丢东西"),
+    "noaircancel": ("0/1", "禁止空中取消"),
+    "combodelay": ("n", "连击输入延迟"),
+    "offscreen_noatk_factor": ("n", "屏幕外攻击判定系数"),
+    "blockratio": ("n", "格挡伤害比例"),
+    "mpblock": ("0/1", "格挡消耗 MP"),
+    "nochipdeath": ("0/1", "禁止削血死亡（chip damage）"),
+    "blockback": ("0/1", "格挡击退"),
+    "nodropen": ("0/1", "禁止掉落物"),
+    "forcemode": ("0/1", "锁定 models.txt 指定的模式（不可在菜单切换）"),
+    "versusdamage": ("n", "对打模式伤害倍率"),
+    "nocheats": ("0/1", "禁止作弊"),
+    "nodropspawn": ("0/1", "禁止掉落物生成实体"),
+    "nodebug": ("0/1", "禁止调试菜单"),
+    "maxattacks": ("n", "最大攻击动画数"),
+    "maxattacktypes": ("n", "最大攻击类型数"),
+    "maxfollows": ("n", "最大 follow 动画数"),
+    "maxfreespecials": ("n", "最大 freespecial 动画数"),
+    "maxidles": ("n", "最大 idle 动画数"),
+    "maxwalks": ("n", "最大 walk 动画数"),
+    "maxbackwalks": ("n", "最大 backwalk 动画数"),
+    "maxups": ("n", "最大 up 动画数"),
+    "maxdowns": ("n", "最大 down 动画数"),
+    "lifescore": ("n", "奖励生命所需分数"),
+    "credscore": ("n", "奖励接关所需分数"),
+    "nomaxrushreset": ("0/1", "maxrush 不重置"),
+}
+
+
 class ModelsTxt:
     def __init__(self, path):
         self.path = path
         self.entities = []                # [(kind, name, rel_path)]
+        self.header = []                  # [(字段, 值)]，models.txt 的全局设置行
         self.limits = {"maxattacks": 4, "maxattacktypes": 10, "maxfollows": 4,
                        "maxfreespecials": 8, "maxidles": 1, "maxwalks": 1,
                        "maxbackwalks": 1, "maxups": 1, "maxdowns": 1}
@@ -1058,6 +1093,9 @@ class ModelsTxt:
                         self.limits[t[0].lower()] = int(t[1])
                     except ValueError:
                         pass
+                    self.header.append((t[0].lower(), t[1]))
+                elif len(t) >= 2 and t[0].lower() in MODELS_HEADER_FIELDS:
+                    self.header.append((t[0].lower(), t[1]))
 
     def add_entity(self, name, rel):
         """往 models.txt 末尾加一行 `load {name} {rel}` 并写盘。
